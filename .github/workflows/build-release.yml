@@ -1,0 +1,139 @@
+name: Build & Release ARM64 APK
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-release:
+    name: Build Signed arm64-v8a Release APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Determine release version
+        id: version
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" && "${GITHUB_REF_NAME}" == v* ]]; then
+            VERSION_NAME="${GITHUB_REF_NAME#v}"
+            RELEASE_TAG="${GITHUB_REF_NAME}"
+          else
+            VERSION_NAME="1.0.${GITHUB_RUN_NUMBER}"
+            RELEASE_TAG="v${VERSION_NAME}"
+          fi
+          echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
+          echo "release_tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "APP_VERSION_NAME=${VERSION_NAME}" >> "$GITHUB_ENV"
+          echo "Resolved version: v${VERSION_NAME} (versionCode=${GITHUB_RUN_NUMBER})"
+
+      - name: Decode release keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > app/release.jks
+          keytool -list -keystore app/release.jks -storepass "$ANDROID_KEYSTORE_PASSWORD" -alias "$ANDROID_KEY_ALIAS"
+
+      - name: Make gradlew executable
+        run: chmod +x gradlew
+
+      - name: Assemble signed arm64-v8a release APK
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: ./gradlew assembleRelease --stacktrace
+
+      - name: Verify arm64-v8a split APK (no universal APK)
+        id: verify_apk
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK_DIR="app/build/outputs/apk/release"
+          ls -la "$APK_DIR"
+
+          if compgen -G "${APK_DIR}/*universal*.apk" > /dev/null; then
+            echo "ERROR: Universal APK should not be generated!"
+            exit 1
+          fi
+
+          ARM64_APK=$(find "$APK_DIR" -maxdepth 1 -name "*arm64-v8a*.apk" | head -n 1)
+          if [[ -z "$ARM64_APK" || ! -f "$ARM64_APK" ]]; then
+            echo "ERROR: arm64-v8a split APK not found!"
+            exit 1
+          fi
+
+          # Verify no non-arm64 native libraries exist inside the APK
+          if unzip -l "$ARM64_APK" | grep -E 'lib/(armeabi|x86|mips)' ; then
+            echo "ERROR: Found non-arm64-v8a native libraries inside APK!"
+            exit 1
+          fi
+
+          # Verify APK signature with apksigner
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1)
+          if [[ -n "$APKSIGNER" ]]; then
+            "$APKSIGNER" verify --verbose --print-certs "$ARM64_APK"
+          fi
+
+          mkdir -p dist
+          FINAL_NAME="AD-Mirror-v${{ steps.version.outputs.version_name }}-arm64-v8a.apk"
+          cp "$ARM64_APK" "dist/${FINAL_NAME}"
+          ls -lh "dist/${FINAL_NAME}"
+
+          echo "apk_path=dist/${FINAL_NAME}" >> "$GITHUB_OUTPUT"
+          echo "apk_name=${FINAL_NAME}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AD-Mirror-v${{ steps.version.outputs.version_name }}-arm64-v8a
+          path: ${{ steps.verify_apk.outputs.apk_path }}
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ steps.version.outputs.release_tag }}"
+          APK="${{ steps.verify_apk.outputs.apk_path }}"
+          NOTES="Signed ARM64-v8a release build of **AD-Mirror** (versionCode \`${GITHUB_RUN_NUMBER}\`).
+
+          ### Highlights
+          - Shizuku privileged 48 kHz 16-bit stereo internal audio capture (no screen-capture dialog)
+          - Optional hardware-accelerated video mirroring (H.264 / H.265 / VP9 / AV1, OFF by default)
+          - Embedded HTTP/WS (\`:8080\`) & optional self-signed HTTPS/WSS (\`:8443\`) server
+          - Ultra-low-latency browser player (\`AudioWorklet\` + plain-HTTP fallback, \`WebCodecs\` video)
+          - Zero-overhead idle battery management (WakeLock & Low-Latency Wi-Fi held only while clients are connected)
+
+          **ABI:** \`arm64-v8a\` only (R8 minified & resource shrunk)."
+
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" "$APK" --clobber
+            gh release edit "$TAG" --title "AD-Mirror ${TAG}" --notes "$NOTES"
+          else
+            gh release create "$TAG" "$APK" --title "AD-Mirror ${TAG}" --notes "$NOTES"
+          fi
+
+      - name: Cleanup keystore
+        if: always()
+        run: rm -f app/release.jks

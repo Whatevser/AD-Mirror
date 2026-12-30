@@ -1,0 +1,374 @@
+package com.admirror.app.ui
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.media.projection.MediaProjectionManager
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.PowerManager
+import android.provider.Settings
+import android.text.Editable
+import android.text.TextWatcher
+import android.view.View
+import android.widget.AdapterView
+import android.widget.ArrayAdapter
+import android.widget.SeekBar
+import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
+import com.admirror.app.R
+import com.admirror.app.databinding.ActivityMainBinding
+import com.admirror.app.model.MirrorStateHolder
+import com.admirror.app.model.MirrorUiState
+import com.admirror.app.model.ResolutionPreset
+import com.admirror.app.model.ShizukuStatus
+import com.admirror.app.model.VideoCodec
+import com.admirror.app.server.NetworkUtils
+import com.admirror.app.service.MirrorForegroundService
+import com.admirror.app.shizuku.ShizukuBridge
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+
+class MainActivity : AppCompatActivity() {
+
+    private lateinit var binding: ActivityMainBinding
+    private var suppressListeners = false
+    private var displayedCodecs: List<VideoCodec> = emptyList()
+    private val fpsOptions = listOf(30, 60)
+
+    private val notificationPermLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { /* optional */ }
+
+    private val mediaProjectionLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == RESULT_OK && result.data != null) {
+            val intent = Intent(this, MirrorForegroundService::class.java).apply {
+                action = MirrorForegroundService.ACTION_MEDIA_PROJECTION_GRANT
+                putExtra(MirrorForegroundService.EXTRA_MP_RESULT_CODE, result.resultCode)
+                putExtra(MirrorForegroundService.EXTRA_MP_RESULT_DATA, result.data)
+            }
+            ContextCompat.startForegroundService(this, intent)
+        } else {
+            Toast.makeText(this, "MediaProjection denied", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        binding = ActivityMainBinding.inflate(layoutInflater)
+        setContentView(binding.root)
+
+        ShizukuBridge.init(this)
+        refreshLanIpAndDoze()
+        requestNotificationPermissionIfNeeded()
+        setupStaticSpinners()
+        setupListeners()
+        observeState()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        ShizukuBridge.refreshStatus()
+        refreshLanIpAndDoze()
+    }
+
+    private fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED
+            ) {
+                notificationPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+    }
+
+    private fun refreshLanIpAndDoze() {
+        val lanIp = NetworkUtils.getLanIpv4Address()
+        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+        val ignoringDoze = pm.isIgnoringBatteryOptimizations(packageName)
+        MirrorStateHolder.update {
+            it.copy(lanIp = lanIp, dozeWhitelisted = ignoringDoze)
+        }
+    }
+
+    private fun setupStaticSpinners() {
+        val resLabels = ResolutionPreset.entries.map { it.displayName }
+        binding.spinnerResolution.adapter = ArrayAdapter(
+            this,
+            android.R.layout.simple_spinner_dropdown_item,
+            resLabels
+        )
+        binding.spinnerFps.adapter = ArrayAdapter(
+            this,
+            android.R.layout.simple_spinner_dropdown_item,
+            fpsOptions.map { "$it fps" }
+        )
+    }
+
+    private fun setupListeners() {
+        binding.btnShizukuPermission.setOnClickListener {
+            ShizukuBridge.requestPermission()
+        }
+
+        binding.btnToggleServer.setOnClickListener {
+            val running = MirrorStateHolder.current().serverRunning
+            if (running) {
+                val stopIntent = Intent(this, MirrorForegroundService::class.java).apply {
+                    action = MirrorForegroundService.ACTION_STOP
+                }
+                startService(stopIntent)
+            } else {
+                if (MirrorStateHolder.current().shizukuStatus != ShizukuStatus.READY) {
+                    ShizukuBridge.refreshStatus()
+                }
+                val startIntent = Intent(this, MirrorForegroundService::class.java).apply {
+                    action = MirrorForegroundService.ACTION_START
+                }
+                ContextCompat.startForegroundService(this, startIntent)
+            }
+        }
+
+        binding.txtHttpUrl.setOnClickListener { copyToClipboard(binding.txtHttpUrl.text.toString()) }
+        binding.txtHttpsUrl.setOnClickListener { copyToClipboard(binding.txtHttpsUrl.text.toString()) }
+
+        binding.switchHttps.setOnCheckedChangeListener { _, isChecked ->
+            if (suppressListeners) return@setOnCheckedChangeListener
+            MirrorStateHolder.update { it.copy(httpsEnabled = isChecked) }
+            if (MirrorStateHolder.current().serverRunning) {
+                val intent = Intent(this, MirrorForegroundService::class.java).apply {
+                    action = MirrorForegroundService.ACTION_TOGGLE_HTTPS
+                    putExtra(MirrorForegroundService.EXTRA_HTTPS_ENABLED, isChecked)
+                }
+                startService(intent)
+            }
+        }
+
+        binding.switchDozeWhitelist.setOnCheckedChangeListener { _, isChecked ->
+            if (suppressListeners) return@setOnCheckedChangeListener
+            toggleDozeWhitelist(isChecked)
+        }
+
+        binding.btnMediaProjectionFallback.setOnClickListener {
+            val mgr = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+            mediaProjectionLauncher.launch(mgr.createScreenCaptureIntent())
+        }
+
+        binding.switchVideoDefault.setOnCheckedChangeListener { _, isChecked ->
+            if (suppressListeners) return@setOnCheckedChangeListener
+            updateVideoSettings { it.copy(enabled = isChecked) }
+        }
+
+        binding.spinnerCodec.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                if (suppressListeners) return
+                val codec = displayedCodecs.getOrNull(position) ?: return
+                updateVideoSettings { it.copy(codec = codec) }
+            }
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
+        }
+
+        binding.spinnerResolution.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                if (suppressListeners) return
+                val preset = ResolutionPreset.entries.getOrNull(position) ?: return
+                binding.editCustomMaxDim.visibility =
+                    if (preset == ResolutionPreset.CUSTOM) View.VISIBLE else View.GONE
+                updateVideoSettings { it.copy(resolutionPreset = preset) }
+            }
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
+        }
+
+        binding.editCustomMaxDim.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun afterTextChanged(s: Editable?) {
+                if (suppressListeners) return
+                val dim = s?.toString()?.toIntOrNull() ?: return
+                if (dim in 320..4096) {
+                    updateVideoSettings { it.copy(customMaxDimension = dim) }
+                }
+            }
+        })
+
+        binding.seekBitrate.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                val mbps = progress + 1
+                binding.txtBitrateLabel.text = "$mbps Mbps"
+            }
+            override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+            override fun onStopTrackingTouch(seekBar: SeekBar?) {
+                if (suppressListeners) return
+                val mbps = (seekBar?.progress ?: 3) + 1
+                updateVideoSettings { it.copy(bitrateMbps = mbps) }
+            }
+        })
+
+        binding.spinnerFps.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                if (suppressListeners) return
+                val fps = fpsOptions.getOrNull(position) ?: 30
+                updateVideoSettings { it.copy(fps = fps) }
+            }
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
+        }
+    }
+
+    private fun updateVideoSettings(transform: (com.admirror.app.model.VideoSettings) -> com.admirror.app.model.VideoSettings) {
+        MirrorStateHolder.update { it.copy(videoSettings = transform(it.videoSettings)) }
+        if (MirrorStateHolder.current().serverRunning) {
+            val intent = Intent(this, MirrorForegroundService::class.java).apply {
+                action = MirrorForegroundService.ACTION_UPDATE_VIDEO
+            }
+            startService(intent)
+        }
+    }
+
+    @SuppressLint("BatteryLife")
+    private fun toggleDozeWhitelist(enable: Boolean) {
+        if (ShizukuBridge.getService() != null) {
+            lifecycleScope.launch(Dispatchers.IO) {
+                val ok = ShizukuBridge.setDozeWhitelist(packageName, enable)
+                runOnUiThread {
+                    val msg = if (ok) {
+                        if (enable) "Added to Doze whitelist via Shizuku" else "Removed from Doze whitelist"
+                    } else {
+                        "Failed to update Doze whitelist"
+                    }
+                    Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
+                }
+            }
+        } else if (enable) {
+            try {
+                val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                    data = Uri.parse("package:$packageName")
+                }
+                startActivity(intent)
+            } catch (_: Throwable) {
+                Toast.makeText(this, "Grant Shizuku first for automatic Doze whitelist", Toast.LENGTH_SHORT).show()
+                refreshLanIpAndDoze()
+            }
+        } else {
+            refreshLanIpAndDoze()
+        }
+    }
+
+    private fun copyToClipboard(url: String) {
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText("AD-Mirror URL", url))
+        Toast.makeText(this, "Copied $url", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun observeState() {
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                MirrorStateHolder.state.collect { state ->
+                    renderState(state)
+                }
+            }
+        }
+    }
+
+    private fun renderState(state: MirrorUiState) {
+        suppressListeners = true
+        try {
+            // Shizuku status
+            when (state.shizukuStatus) {
+                ShizukuStatus.READY -> {
+                    binding.txtShizukuStatus.text = "Connected & Authorized"
+                    binding.txtShizukuStatus.setTextColor(getColor(R.color.accent_green))
+                    binding.btnShizukuPermission.visibility = View.GONE
+                }
+                ShizukuStatus.BINDING -> {
+                    binding.txtShizukuStatus.text = "Binding UserService..."
+                    binding.txtShizukuStatus.setTextColor(getColor(R.color.accent_amber))
+                    binding.btnShizukuPermission.visibility = View.GONE
+                }
+                ShizukuStatus.PERMISSION_REQUIRED -> {
+                    binding.txtShizukuStatus.text = "Permission Required"
+                    binding.txtShizukuStatus.setTextColor(getColor(R.color.accent_amber))
+                    binding.btnShizukuPermission.visibility = View.VISIBLE
+                    binding.btnShizukuPermission.text = "Grant"
+                }
+                ShizukuStatus.NOT_RUNNING -> {
+                    binding.txtShizukuStatus.text = "Shizuku Not Running"
+                    binding.txtShizukuStatus.setTextColor(getColor(R.color.accent_red))
+                    binding.btnShizukuPermission.visibility = View.VISIBLE
+                    binding.btnShizukuPermission.text = "Retry"
+                }
+            }
+
+            // Server button & status
+            binding.btnToggleServer.text = if (state.serverRunning) "Stop Server" else "Start Server"
+            val btnColor = if (state.serverRunning) R.color.accent_red else R.color.accent_primary
+            binding.btnToggleServer.setBackgroundColor(getColor(btnColor))
+
+            binding.txtClientCount.text = "${state.activeClients} client${if (state.activeClients == 1) "" else "s"}"
+            val streamTag = when {
+                !state.serverRunning -> "Stopped"
+                state.videoStreaming -> "Audio + Video (${state.activeVideoWidth}x${state.activeVideoHeight})"
+                state.audioStreaming -> "Audio Only (48kHz PCM)"
+                else -> state.statusMessage
+            }
+            binding.txtStatusDetail.text = streamTag
+
+            // LAN URLs
+            binding.txtHttpUrl.text = "http://${state.lanIp}:${state.httpPort}"
+            binding.txtHttpsUrl.text = "https://${state.lanIp}:${state.httpsPort}"
+            binding.txtHttpsUrl.visibility = if (state.httpsEnabled) View.VISIBLE else View.GONE
+
+            binding.switchHttps.isChecked = state.httpsEnabled
+            binding.switchDozeWhitelist.isChecked = state.dozeWhitelisted
+            binding.btnMediaProjectionFallback.visibility =
+                if (state.needsMediaProjectionFallback) View.VISIBLE else View.GONE
+
+            // Video settings
+            val vs = state.videoSettings
+            binding.switchVideoDefault.isChecked = vs.enabled
+
+            if (displayedCodecs != state.availableCodecs) {
+                displayedCodecs = state.availableCodecs
+                binding.spinnerCodec.adapter = ArrayAdapter(
+                    this,
+                    android.R.layout.simple_spinner_dropdown_item,
+                    displayedCodecs.map { it.displayName }
+                )
+            }
+            val codecIdx = displayedCodecs.indexOf(vs.codec).coerceAtLeast(0)
+            if (binding.spinnerCodec.selectedItemPosition != codecIdx) {
+                binding.spinnerCodec.setSelection(codecIdx, false)
+            }
+
+            val resIdx = ResolutionPreset.entries.indexOf(vs.resolutionPreset).coerceAtLeast(0)
+            if (binding.spinnerResolution.selectedItemPosition != resIdx) {
+                binding.spinnerResolution.setSelection(resIdx, false)
+            }
+            binding.editCustomMaxDim.visibility =
+                if (vs.resolutionPreset == ResolutionPreset.CUSTOM) View.VISIBLE else View.GONE
+
+            val bitrateProg = (vs.bitrateMbps - 1).coerceIn(0, 19)
+            if (binding.seekBitrate.progress != bitrateProg) {
+                binding.seekBitrate.progress = bitrateProg
+            }
+            binding.txtBitrateLabel.text = "${vs.bitrateMbps} Mbps"
+
+            val fpsIdx = fpsOptions.indexOf(vs.fps).coerceAtLeast(0)
+            if (binding.spinnerFps.selectedItemPosition != fpsIdx) {
+                binding.spinnerFps.setSelection(fpsIdx, false)
+            }
+        } finally {
+            suppressListeners = false
+        }
+    }
+}

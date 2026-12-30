@@ -1,0 +1,745 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>AD-Mirror</title>
+<style>
+  :root {
+    --bg: #0d1017;
+    --card: #161b26;
+    --surface: #1e2433;
+    --border: #2a3245;
+    --text: #eef1f8;
+    --muted: #8c96ad;
+    --accent: #4f8cff;
+    --accent-hover: #3b78eb;
+    --green: #2ecc71;
+    --amber: #f39c12;
+    --red: #e74c3c;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding: 20px 16px 40px;
+  }
+  .container { width: 100%; max-width: 820px; display: flex; flex-direction: column; gap: 16px; }
+  header {
+    display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px;
+    padding-bottom: 6px; border-bottom: 1px solid var(--border);
+  }
+  .brand { display: flex; align-items: center; gap: 10px; }
+  .brand h1 { font-size: 1.25rem; font-weight: 700; letter-spacing: -0.02em; }
+  .badge {
+    font-size: 0.75rem; font-weight: 600; padding: 4px 10px; border-radius: 999px;
+    background: var(--surface); color: var(--muted); border: 1px solid var(--border);
+    display: inline-flex; align-items: center; gap: 6px;
+  }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+  .dot.ok { background: var(--green); box-shadow: 0 0 8px rgba(46,204,113,0.6); }
+  .dot.warn { background: var(--amber); }
+  .dot.err { background: var(--red); }
+
+  .card {
+    background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 18px;
+    display: flex; flex-direction: column; gap: 14px;
+  }
+  .row { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+  .btn {
+    border: none; border-radius: 10px; padding: 11px 20px; font-size: 0.92rem; font-weight: 600;
+    cursor: pointer; transition: background 0.15s, transform 0.08s; color: #fff; background: var(--accent);
+  }
+  .btn:hover { background: var(--accent-hover); }
+  .btn:active { transform: scale(0.98); }
+  .btn.stop { background: var(--red); }
+  .btn.stop:hover { background: #cf3d2e; }
+  .btn.secondary { background: var(--surface); color: var(--text); border: 1px solid var(--border); }
+  .btn.secondary:hover { background: #272f42; }
+  .btn.sm { padding: 7px 13px; font-size: 0.82rem; }
+
+  .volume-wrap { display: flex; align-items: center; gap: 10px; flex: 1; min-width: 180px; }
+  input[type="range"] { flex: 1; accent-color: var(--accent); cursor: pointer; }
+  .stats { display: flex; gap: 14px; flex-wrap: wrap; font-size: 0.82rem; color: var(--muted); }
+  .stats strong { color: var(--text); font-weight: 600; }
+
+  details summary {
+    list-style: none; cursor: pointer; display: flex; align-items: center; justify-content: space-between;
+    font-weight: 600; font-size: 0.98rem; user-select: none;
+  }
+  details summary::-webkit-details-marker { display: none; }
+  .chev { color: var(--muted); transition: transform 0.18s; }
+  details[open] .chev { transform: rotate(180deg); }
+
+  .grid {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin-top: 12px;
+  }
+  .field { display: flex; flex-direction: column; gap: 5px; }
+  .field label { font-size: 0.78rem; color: var(--muted); font-weight: 500; }
+  select, input[type="number"] {
+    background: var(--surface); color: var(--text); border: 1px solid var(--border);
+    border-radius: 8px; padding: 8px 10px; font-size: 0.88rem; outline: none;
+  }
+  select:focus, input[type="number"]:focus { border-color: var(--accent); }
+
+  .switch-wrap { display: flex; align-items: center; gap: 10px; }
+  .switch { position: relative; width: 44px; height: 24px; }
+  .switch input { opacity: 0; width: 0; height: 0; }
+  .slider {
+    position: absolute; inset: 0; background: var(--surface); border: 1px solid var(--border);
+    border-radius: 999px; transition: 0.2s; cursor: pointer;
+  }
+  .slider:before {
+    content: ""; position: absolute; width: 18px; height: 18px; left: 2px; top: 2px;
+    background: #fff; border-radius: 50%; transition: 0.2s;
+  }
+  .switch input:checked + .slider { background: var(--accent); border-color: var(--accent); }
+  .switch input:checked + .slider:before { transform: translateX(20px); }
+
+  .notice {
+    background: rgba(243, 156, 18, 0.12); border: 1px solid rgba(243, 156, 18, 0.35);
+    color: #f8d49a; border-radius: 10px; padding: 12px 14px; font-size: 0.84rem; line-height: 1.45;
+  }
+  .notice a { color: #7db0ff; font-weight: 600; }
+
+  .video-stage {
+    position: relative; width: 100%; background: #05070b; border-radius: 12px; overflow: hidden;
+    border: 1px solid var(--border); display: none; align-items: center; justify-content: center;
+    min-height: 220px;
+  }
+  .video-stage.active { display: flex; }
+  #videoCanvas { max-width: 100%; max-height: 75vh; width: auto; height: auto; display: block; }
+  .video-overlay {
+    position: absolute; top: 10px; right: 10px; display: flex; gap: 8px; align-items: center;
+  }
+  .pill-dark {
+    background: rgba(13,16,23,0.78); backdrop-filter: blur(4px); border: 1px solid rgba(255,255,255,0.12);
+    padding: 4px 9px; border-radius: 8px; font-size: 0.76rem; color: var(--text);
+  }
+</style>
+</head>
+<body>
+<div class="container">
+  <header>
+    <div class="brand">
+      <h1>AD-Mirror</h1>
+      <span class="badge"><span id="connDot" class="dot"></span><span id="connText">Disconnected</span></span>
+    </div>
+    <div class="stats">
+      <span>Engine: <strong id="audioEngine">—</strong></span>
+      <span>RTT: <strong id="rttVal">—</strong></span>
+      <span>Buffer: <strong id="bufVal">—</strong></span>
+    </div>
+  </header>
+
+  <section class="card">
+    <div class="row">
+      <button id="playBtn" class="btn">Play Audio</button>
+      <div class="volume-wrap">
+        <button id="muteBtn" class="btn secondary sm">Mute</button>
+        <input id="volSlider" type="range" min="0" max="150" value="100">
+        <span id="volLabel" style="min-width:42px;text-align:right;font-size:0.85rem;color:var(--muted)">100%</span>
+      </div>
+    </div>
+    <div class="stats">
+      <span>Format: <strong>48 kHz · 16-bit Stereo PCM</strong></span>
+      <span>Status: <strong id="serverStatus">Ready</strong></span>
+    </div>
+  </section>
+
+  <section class="card">
+    <details id="videoDetails">
+      <summary>
+        <span>Video Mirroring <span id="videoStateBadge" class="badge" style="margin-left:8px;">OFF</span></span>
+        <span class="chev">▼</span>
+      </summary>
+
+      <div style="margin-top:14px;display:flex;flex-direction:column;gap:12px;">
+        <div id="webcodecsNotice" class="notice" style="display:none;"></div>
+
+        <div class="row">
+          <div class="switch-wrap">
+            <label class="switch">
+              <input id="videoToggle" type="checkbox">
+              <span class="slider"></span>
+            </label>
+            <span style="font-size:0.9rem;font-weight:600;">Enable Hardware Video Stream</span>
+          </div>
+          <button id="applyVideoBtn" class="btn secondary sm">Apply Settings</button>
+        </div>
+
+        <div class="grid">
+          <div class="field">
+            <label for="codecSelect">Hardware Codec</label>
+            <select id="codecSelect"></select>
+          </div>
+          <div class="field">
+            <label for="resSelect">Resolution</label>
+            <select id="resSelect">
+              <option value="480p">480p (854 max)</option>
+              <option value="720p" selected>720p (1280 max)</option>
+              <option value="1080p">1080p (1920 max)</option>
+              <option value="native">Native</option>
+              <option value="custom">Custom Max Dim</option>
+            </select>
+          </div>
+          <div class="field" id="customDimField" style="display:none;">
+            <label for="customDimInput">Max Dimension (px)</label>
+            <input id="customDimInput" type="number" min="320" max="4096" step="16" value="1280">
+          </div>
+          <div class="field">
+            <label for="fpsSelect">Frame Rate</label>
+            <select id="fpsSelect">
+              <option value="30" selected>30 fps</option>
+              <option value="60">60 fps</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="bitrateRange">Bitrate: <span id="bitrateVal">4</span> Mbps</label>
+            <input id="bitrateRange" type="range" min="1" max="20" value="4">
+          </div>
+        </div>
+
+        <div id="videoStage" class="video-stage">
+          <canvas id="videoCanvas"></canvas>
+          <div class="video-overlay">
+            <span id="videoStats" class="pill-dark">—</span>
+            <button id="fullscreenBtn" class="btn secondary sm">Fullscreen</button>
+          </div>
+        </div>
+      </div>
+    </details>
+  </section>
+</div>
+
+<script>
+(() => {
+  const SAMPLE_RATE = 48000;
+  const CHANNELS = 2;
+
+  // UI elements
+  const playBtn = document.getElementById('playBtn');
+  const muteBtn = document.getElementById('muteBtn');
+  const volSlider = document.getElementById('volSlider');
+  const volLabel = document.getElementById('volLabel');
+  const connDot = document.getElementById('connDot');
+  const connText = document.getElementById('connText');
+  const audioEngineEl = document.getElementById('audioEngine');
+  const rttValEl = document.getElementById('rttVal');
+  const bufValEl = document.getElementById('bufVal');
+  const serverStatusEl = document.getElementById('serverStatus');
+
+  const videoToggle = document.getElementById('videoToggle');
+  const videoStateBadge = document.getElementById('videoStateBadge');
+  const codecSelect = document.getElementById('codecSelect');
+  const resSelect = document.getElementById('resSelect');
+  const customDimField = document.getElementById('customDimField');
+  const customDimInput = document.getElementById('customDimInput');
+  const fpsSelect = document.getElementById('fpsSelect');
+  const bitrateRange = document.getElementById('bitrateRange');
+  const bitrateVal = document.getElementById('bitrateVal');
+  const applyVideoBtn = document.getElementById('applyVideoBtn');
+  const webcodecsNotice = document.getElementById('webcodecsNotice');
+  const videoStage = document.getElementById('videoStage');
+  const videoCanvas = document.getElementById('videoCanvas');
+  const videoCtx = videoCanvas.getContext('2d');
+  const videoStats = document.getElementById('videoStats');
+  const fullscreenBtn = document.getElementById('fullscreenBtn');
+
+  let ws = null;
+  let playing = false;
+  let muted = false;
+  let pingTimer = null;
+  let serverInfo = { httpsEnabled: false, httpsPort: 8443 };
+
+  // Audio playback state
+  let audioCtx = null;
+  let gainNode = null;
+  let workletNode = null;
+  let useWorklet = false;
+  let nextPlayTime = 0;
+
+  // Video decoding state (WebCodecs)
+  const hasWebCodecs = typeof VideoDecoder !== 'undefined' && typeof EncodedVideoChunk !== 'undefined';
+  let videoDecoder = null;
+  let decoderConfigured = false;
+  let currentDecoderCodecKey = '';
+  let cachedConfigBytes = null;
+  let waitingForKeyFrame = true;
+  let videoFrameCount = 0;
+  let lastFpsTick = performance.now();
+  let measuredFps = 0;
+
+  function setConnState(state, text) {
+    connDot.className = 'dot ' + state;
+    connText.textContent = text;
+  }
+
+  function updateWebCodecsNotice() {
+    if (hasWebCodecs) {
+      webcodecsNotice.style.display = 'none';
+      return;
+    }
+    const host = window.location.hostname;
+    const httpsPort = serverInfo.httpsPort || 8443;
+    const httpsUrl = `https://${host}:${httpsPort}/`;
+    if (serverInfo.httpsEnabled) {
+      webcodecsNotice.innerHTML =
+        `<strong>WebCodecs video requires a Secure Context (HTTPS) on LAN IPs.</strong> ` +
+        `Audio works here over plain HTTP, or open <a href="${httpsUrl}">${httpsUrl}</a> (accept the self-signed certificate once) to unlock low-latency WebCodecs video & AudioWorklet.`;
+    } else {
+      webcodecsNotice.innerHTML =
+        `<strong>WebCodecs video requires HTTPS on LAN IPs.</strong> ` +
+        `Enable the <em>HTTPS / WSS (:8443)</em> toggle in the AD-Mirror Android app, then open <code>${httpsUrl}</code> to stream video.`;
+    }
+    webcodecsNotice.style.display = 'block';
+  }
+
+  async function initAudio() {
+    if (audioCtx) {
+      if (audioCtx.state === 'suspended') await audioCtx.resume();
+      return;
+    }
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    audioCtx = new Ctx({ sampleRate: SAMPLE_RATE, latencyHint: 'interactive' });
+    gainNode = audioCtx.createGain();
+    applyGain();
+    gainNode.connect(audioCtx.destination);
+
+    if (window.isSecureContext && audioCtx.audioWorklet) {
+      try {
+        await audioCtx.audioWorklet.addModule('/worklet.js');
+        workletNode = new AudioWorkletNode(audioCtx, 'pcm-ring-processor', {
+          outputChannelCount: [CHANNELS]
+        });
+        workletNode.port.onmessage = (e) => {
+          if (e.data && typeof e.data.bufferMs === 'number') {
+            bufValEl.textContent = e.data.bufferMs + ' ms';
+          }
+        };
+        workletNode.connect(gainNode);
+        useWorklet = true;
+        audioEngineEl.textContent = 'AudioWorklet';
+        return;
+      } catch (err) {
+        console.warn('AudioWorklet fallback to AudioBufferSourceNode:', err);
+      }
+    }
+    useWorklet = false;
+    nextPlayTime = 0;
+    audioEngineEl.textContent = 'WebAudio Fallback';
+  }
+
+  function teardownAudio() {
+    if (workletNode) {
+      try { workletNode.port.postMessage('reset'); workletNode.disconnect(); } catch (_) {}
+      workletNode = null;
+    }
+    if (audioCtx) {
+      try { audioCtx.close(); } catch (_) {}
+      audioCtx = null;
+      gainNode = null;
+    }
+    nextPlayTime = 0;
+    bufValEl.textContent = '—';
+  }
+
+  function applyGain() {
+    if (!gainNode) return;
+    gainNode.gain.value = muted ? 0 : (Number(volSlider.value) / 100);
+  }
+
+  function feedPcmAudio(arrayBuffer, byteOffset, byteLength) {
+    if (!playing || !audioCtx) return;
+
+    if (useWorklet && workletNode) {
+      // Slice exact PCM payload and transfer zero-copy to AudioWorklet
+      const pcmSlice = arrayBuffer.slice(byteOffset, byteOffset + byteLength);
+      workletNode.port.postMessage(pcmSlice, [pcmSlice]);
+      return;
+    }
+
+    // Plain-HTTP fallback: scheduled low-latency AudioBufferSourceNode ring
+    const pcm16 = new Int16Array(arrayBuffer, byteOffset, byteLength >> 1);
+    const frameCount = pcm16.length >> 1;
+    if (frameCount === 0) return;
+
+    const buffer = audioCtx.createBuffer(CHANNELS, frameCount, SAMPLE_RATE);
+    const chL = buffer.getChannelData(0);
+    const chR = buffer.getChannelData(1);
+    const inv = 1.0 / 32768.0;
+    for (let i = 0; i < frameCount; i++) {
+      chL[i] = pcm16[i * 2] * inv;
+      chR[i] = pcm16[i * 2 + 1] * inv;
+    }
+
+    const now = audioCtx.currentTime;
+    const targetLead = 0.035; // 35ms target
+    const maxLead = 0.095;    // clamp drift above 95ms
+    if (nextPlayTime < now || nextPlayTime - now > maxLead) {
+      nextPlayTime = now + targetLead;
+    }
+
+    const src = audioCtx.createBufferSource();
+    src.buffer = buffer;
+    src.connect(gainNode);
+    src.start(nextPlayTime);
+    nextPlayTime += buffer.duration;
+
+    bufValEl.textContent = Math.max(0, Math.round((nextPlayTime - now) * 1000)) + ' ms';
+  }
+
+  // ==================== WEBCODECS VIDEO DECODER ====================
+
+  function parseAvcCodecStringFromAnnexB(bytes) {
+    for (let i = 0; i < bytes.length - 6; i++) {
+      let startLen = 0;
+      if (bytes[i] === 0 && bytes[i + 1] === 0 && bytes[i + 2] === 1) startLen = 3;
+      else if (bytes[i] === 0 && bytes[i + 1] === 0 && bytes[i + 2] === 0 && bytes[i + 3] === 1) startLen = 4;
+      if (startLen > 0) {
+        const nalType = bytes[i + startLen] & 0x1F;
+        if (nalType === 7 && i + startLen + 3 < bytes.length) {
+          const p = bytes[i + startLen + 1].toString(16).padStart(2, '0');
+          const c = bytes[i + startLen + 2].toString(16).padStart(2, '0');
+          const l = bytes[i + startLen + 3].toString(16).padStart(2, '0');
+          return `avc1.${p}${c}${l}`.toUpperCase();
+        }
+      }
+    }
+    return 'avc1.42E028';
+  }
+
+  function resolveCodecString(codecWireId, configBytes) {
+    switch (codecWireId) {
+      case 0: return configBytes ? parseAvcCodecStringFromAnnexB(configBytes) : 'avc1.42E028';
+      case 1: return 'hev1.1.6.L120.90';
+      case 2: return 'vp09.00.41.08';
+      case 3: return 'av01.0.08M.08';
+      default: return 'avc1.42E028';
+    }
+  }
+
+  function resetVideoDecoder() {
+    if (videoDecoder) {
+      try { videoDecoder.close(); } catch (_) {}
+      videoDecoder = null;
+    }
+    decoderConfigured = false;
+    currentDecoderCodecKey = '';
+    cachedConfigBytes = null;
+    waitingForKeyFrame = true;
+  }
+
+  function ensureVideoDecoder(codecWireId, width, height, configBytes) {
+    if (!hasWebCodecs) return false;
+    const codecStr = resolveCodecString(codecWireId, configBytes);
+    const key = `${codecStr}:${width}x${height}`;
+    if (videoDecoder && videoDecoder.state === 'configured' && currentDecoderCodecKey === key) {
+      return true;
+    }
+    resetVideoDecoder();
+    cachedConfigBytes = configBytes;
+
+    videoDecoder = new VideoDecoder({
+      output: (frame) => {
+        if (videoCanvas.width !== frame.displayWidth || videoCanvas.height !== frame.displayHeight) {
+          videoCanvas.width = frame.displayWidth;
+          videoCanvas.height = frame.displayHeight;
+        }
+        videoCtx.drawImage(frame, 0, 0);
+        frame.close();
+
+        videoFrameCount++;
+        const now = performance.now();
+        if (now - lastFpsTick >= 1000) {
+          measuredFps = Math.round((videoFrameCount * 1000) / (now - lastFpsTick));
+          videoFrameCount = 0;
+          lastFpsTick = now;
+          videoStats.textContent = `${videoCanvas.width}×${videoCanvas.height} · ${measuredFps} fps`;
+        }
+      },
+      error: (err) => {
+        console.warn('VideoDecoder error, resetting:', err);
+        resetVideoDecoder();
+        sendJson({ type: 'request_keyframe' });
+      }
+    });
+
+    try {
+      videoDecoder.configure({
+        codec: codecStr,
+        codedWidth: width,
+        codedHeight: height,
+        optimizeForLatency: true
+      });
+      decoderConfigured = true;
+      currentDecoderCodecKey = key;
+      waitingForKeyFrame = true;
+      return true;
+    } catch (err) {
+      console.error('VideoDecoder.configure failed for', codecStr, err);
+      return false;
+    }
+  }
+
+  function handleVideoPacket(buf) {
+    if (!hasWebCodecs) return;
+    const view = new DataView(buf);
+    const flags = view.getUint8(1);
+    const codecWireId = view.getUint8(2);
+    const width = view.getUint16(3, false);
+    const height = view.getUint16(5, false);
+    const ptsHi = view.getUint32(7, false);
+    const ptsLo = view.getUint32(11, false);
+    const ptsUs = ptsHi * 4294967296 + ptsLo;
+    const payload = new Uint8Array(buf, 15);
+
+    const isKey = (flags & 0x01) !== 0;
+    const isConfig = (flags & 0x02) !== 0;
+
+    if (isConfig) {
+      cachedConfigBytes = new Uint8Array(payload);
+      ensureVideoDecoder(codecWireId, width, height, cachedConfigBytes);
+      return;
+    }
+
+    if (!decoderConfigured) {
+      if ((codecWireId === 0 || codecWireId === 1) && !cachedConfigBytes) {
+        sendJson({ type: 'request_keyframe' });
+        return;
+      }
+      if (!ensureVideoDecoder(codecWireId, width, height, cachedConfigBytes)) return;
+    }
+
+    if (waitingForKeyFrame && !isKey) {
+      return;
+    }
+
+    let chunkData = payload;
+    // For Annex-B H.264/H.265, prepend SPS/PPS/VPS config before keyframes
+    if (isKey && (codecWireId === 0 || codecWireId === 1) && cachedConfigBytes) {
+      const merged = new Uint8Array(cachedConfigBytes.length + payload.length);
+      merged.set(cachedConfigBytes, 0);
+      merged.set(payload, cachedConfigBytes.length);
+      chunkData = merged;
+    }
+
+    try {
+      if (videoDecoder.decodeQueueSize > 4 && !isKey) {
+        // Drop P-frame backlog to maintain ultra-low latency
+        return;
+      }
+      videoDecoder.decode(new EncodedVideoChunk({
+        type: isKey ? 'key' : 'delta',
+        timestamp: ptsUs,
+        data: chunkData
+      }));
+      if (isKey) waitingForKeyFrame = false;
+    } catch (err) {
+      console.warn('Decode failed:', err);
+      waitingForKeyFrame = true;
+      sendJson({ type: 'request_keyframe' });
+    }
+  }
+
+  // ==================== WEBSOCKET CONTROL ====================
+
+  function sendJson(obj) {
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify(obj));
+    }
+  }
+
+  function applyStateMessage(msg) {
+    if (msg.server) {
+      serverInfo = msg.server;
+      serverStatusEl.textContent = msg.server.statusMessage || 'Connected';
+      updateWebCodecsNotice();
+    }
+    if (msg.video) {
+      const v = msg.video;
+      const available = Array.isArray(v.availableCodecs) ? v.availableCodecs : ['h264'];
+      const labels = { h264: 'H.264 (AVC)', h265: 'H.265 (HEVC)', vp9: 'VP9', av1: 'AV1' };
+      const existing = Array.from(codecSelect.options).map(o => o.value).join(',');
+      if (existing !== available.join(',')) {
+        codecSelect.innerHTML = '';
+        for (const id of available) {
+          const opt = document.createElement('option');
+          opt.value = id;
+          opt.textContent = labels[id] || id.toUpperCase();
+          codecSelect.appendChild(opt);
+        }
+      }
+      codecSelect.value = v.codec || available[0];
+      resSelect.value = v.resolution || '720p';
+      customDimField.style.display = resSelect.value === 'custom' ? 'flex' : 'none';
+      if (v.customMaxDim) customDimInput.value = v.customMaxDim;
+      if (v.bitrateMbps) {
+        bitrateRange.value = v.bitrateMbps;
+        bitrateVal.textContent = v.bitrateMbps;
+      }
+      if (v.fps) fpsSelect.value = String(v.fps);
+
+      videoToggle.checked = !!v.enabled;
+      videoStateBadge.textContent = v.streaming ? `${v.width}×${v.height}` : (v.enabled ? 'STARTING' : 'OFF');
+      if (v.enabled && hasWebCodecs) {
+        videoStage.classList.add('active');
+      } else {
+        videoStage.classList.remove('active');
+        resetVideoDecoder();
+      }
+    }
+  }
+
+  function connectWs() {
+    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
+    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const url = `${proto}//${window.location.host}/ws`;
+    setConnState('warn', 'Connecting…');
+
+    ws = new WebSocket(url);
+    ws.binaryType = 'arraybuffer';
+
+    ws.onopen = () => {
+      setConnState('ok', 'Connected');
+      clearInterval(pingTimer);
+      pingTimer = setInterval(() => {
+        sendJson({ type: 'ping', t: Date.now() });
+      }, 2000);
+      sendJson({ type: 'ping', t: Date.now() });
+    };
+
+    ws.onmessage = (event) => {
+      if (typeof event.data === 'string') {
+        try {
+          const msg = JSON.parse(event.data);
+          if (msg.type === 'pong') {
+            rttValEl.textContent = Math.max(0, Date.now() - msg.t) + ' ms';
+          } else if (msg.type === 'state') {
+            applyStateMessage(msg);
+          }
+        } catch (_) {}
+        return;
+      }
+
+      const buf = event.data;
+      if (!(buf instanceof ArrayBuffer) || buf.byteLength < 2) return;
+      const packetType = new Uint8Array(buf, 0, 1)[0];
+      if (packetType === 0x01 && buf.byteLength > 9) {
+        feedPcmAudio(buf, 9, buf.byteLength - 9);
+      } else if (packetType === 0x02 && buf.byteLength > 15) {
+        handleVideoPacket(buf);
+      }
+    };
+
+    ws.onclose = () => {
+      clearInterval(pingTimer);
+      setConnState('err', 'Disconnected');
+      rttValEl.textContent = '—';
+      resetVideoDecoder();
+      videoStage.classList.remove('active');
+      if (playing) {
+        setTimeout(() => { if (playing) connectWs(); }, 1500);
+      }
+    };
+
+    ws.onerror = () => {
+      setConnState('err', 'Connection Error');
+    };
+  }
+
+  function disconnectWs() {
+    clearInterval(pingTimer);
+    if (ws) {
+      const old = ws;
+      ws = null;
+      try { old.close(); } catch (_) {}
+    }
+    resetVideoDecoder();
+    videoStage.classList.remove('active');
+    setConnState('', 'Disconnected');
+  }
+
+  function sendVideoConfig() {
+    sendJson({
+      type: 'video_config',
+      enabled: videoToggle.checked,
+      codec: codecSelect.value,
+      resolution: resSelect.value,
+      customMaxDim: Number(customDimInput.value) || 1280,
+      bitrateMbps: Number(bitrateRange.value) || 4,
+      fps: Number(fpsSelect.value) || 30
+    });
+  }
+
+  // UI Event Listeners
+  playBtn.addEventListener('click', async () => {
+    if (!playing) {
+      playing = true;
+      playBtn.textContent = 'Stop';
+      playBtn.classList.add('stop');
+      await initAudio();
+      connectWs();
+    } else {
+      playing = false;
+      playBtn.textContent = 'Play Audio';
+      playBtn.classList.remove('stop');
+      disconnectWs();
+      teardownAudio();
+    }
+  });
+
+  muteBtn.addEventListener('click', () => {
+    muted = !muted;
+    muteBtn.textContent = muted ? 'Unmute' : 'Mute';
+    applyGain();
+  });
+
+  volSlider.addEventListener('input', () => {
+    volLabel.textContent = volSlider.value + '%';
+    applyGain();
+  });
+
+  resSelect.addEventListener('change', () => {
+    customDimField.style.display = resSelect.value === 'custom' ? 'flex' : 'none';
+  });
+
+  bitrateRange.addEventListener('input', () => {
+    bitrateVal.textContent = bitrateRange.value;
+  });
+
+  videoToggle.addEventListener('change', () => {
+    if (!playing && videoToggle.checked) {
+      playBtn.click();
+      setTimeout(sendVideoConfig, 400);
+    } else {
+      sendVideoConfig();
+    }
+  });
+
+  applyVideoBtn.addEventListener('click', () => {
+    sendVideoConfig();
+  });
+
+  fullscreenBtn.addEventListener('click', () => {
+    if (document.fullscreenElement) {
+      document.exitFullscreen();
+    } else if (videoStage.requestFullscreen) {
+      videoStage.requestFullscreen();
+    }
+  });
+
+  // Fetch initial server metadata over HTTP before starting audio
+  fetch('/api/info')
+    .then(r => r.json())
+    .then(info => applyStateMessage(info))
+    .catch(() => updateWebCodecsNotice());
+})();
+</script>
+</body>
+</html>
