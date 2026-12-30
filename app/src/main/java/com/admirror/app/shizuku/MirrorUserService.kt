@@ -762,9 +762,11 @@ class MirrorUserService : IMirrorUserService.Stub {
             ).coerceAtLeast(AUDIO_READ_BYTES * 2)
 
             val recBuilder = AudioRecord.Builder()
-                .setAudioAttributes(attrs)
                 .setAudioFormat(format)
                 .setBufferSizeInBytes(minBuf * 4)
+            AudioRecord.Builder::class.java
+                .getMethod("setAudioAttributes", AudioAttributes::class.java)
+                .invoke(recBuilder, attrs)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 recBuilder.setContext(ctx)
             }
