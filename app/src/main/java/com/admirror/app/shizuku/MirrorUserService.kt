@@ -674,20 +674,55 @@ class MirrorUserService : IMirrorUserService.Stub {
                     policyClass
                 )
                 registerStatic.isAccessible = true
-                val status = registerStatic.invoke(null, policyObj) as Int
-                dlog("registerAudioPolicyStatic($routeFlagName/$profileName) -> status=$status")
+                var status = registerStatic.invoke(null, policyObj) as Int
+                var policyStatus = try {
+                    policyClass.getMethod("getStatus").invoke(policyObj) as? Int ?: -1
+                } catch (_: Throwable) { -1 }
+                val mixReg = try {
+                    mixClass.getMethod("getRegistration").invoke(audioMix) as? String ?: ""
+                } catch (_: Throwable) { "" }
+                dlog("registerAudioPolicyStatic($routeFlagName/$profileName) -> status=$status policyStatus=$policyStatus mixReg='$mixReg'")
+
+                if (status != 0) {
+                    // Try instance registerAudioPolicy fallback
+                    val am = ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                    if (am != null) {
+                        val regInst = AudioManager::class.java.getMethod("registerAudioPolicy", policyClass)
+                        status = regInst.invoke(am, policyObj) as Int
+                        policyStatus = try {
+                            policyClass.getMethod("getStatus").invoke(policyObj) as? Int ?: -1
+                        } catch (_: Throwable) { -1 }
+                        dlog("registerAudioPolicy(instance) -> status=$status policyStatus=$policyStatus")
+                    }
+                }
                 if (status != 0) {
                     errors.add("AudioPolicy($routeFlagName/$profileName) status=$status")
                     continue
                 }
 
                 val createSink = policyClass.getMethod("createAudioRecordSink", mixClass)
-                val record = createSink.invoke(policyObj, audioMix) as? AudioRecord
+                var record = createSink.invoke(policyObj, audioMix) as? AudioRecord
+                dlog("createAudioRecordSink($routeFlagName/$profileName) -> record=${record != null} state=${record?.state}")
+
+                // If AudioPolicy.createAudioRecordSink returned null or uninitialized on Android 15,
+                // construct the matching REMOTE_SUBMIX AudioRecord directly with FakeContext + mix address tag.
+                if (record == null || record.state != AudioRecord.STATE_INITIALIZED) {
+                    try { record?.release() } catch (_: Throwable) {}
+                    val resolvedReg = try {
+                        mixClass.getMethod("getRegistration").invoke(audioMix) as? String ?: ""
+                    } catch (_: Throwable) { "" }
+                    if (resolvedReg.isNotEmpty()) {
+                        record = tryCreateDirectPolicySinkRecord(ctx, format, resolvedReg)
+                    }
+                }
+
                 if (record != null && record.state == AudioRecord.STATE_INITIALIZED) {
-                    dlog("AudioPolicy sink created ($routeFlagName/$profileName, state=${record.state})")
+                    dlog("AudioPolicy sink ready ($routeFlagName/$profileName, state=${record.state})")
                     return record to policyObj!!
                 }
-                errors.add("AudioPolicy($routeFlagName/$profileName) sink=${record?.state}")
+                val failMsg = "AudioPolicy($routeFlagName/$profileName) sink=${record?.state} (policyStatus=$policyStatus, mixReg='$mixReg')"
+                dlog(failMsg)
+                errors.add(failMsg)
                 record?.release()
                 unregisterAudioPolicy(policyObj)
             } catch (t: Throwable) {
@@ -699,6 +734,51 @@ class MirrorUserService : IMirrorUserService.Stub {
             }
         }
         return null
+    }
+
+    @SuppressLint("MissingPermission", "PrivateApi", "DiscouragedPrivateApi")
+    private fun tryCreateDirectPolicySinkRecord(
+        ctx: Context,
+        format: AudioFormat,
+        mixRegistration: String
+    ): AudioRecord? {
+        return try {
+            val attrBuilder = AudioAttributes.Builder()
+            val setPreset = AudioAttributes.Builder::class.java.getMethod(
+                "setInternalCapturePreset",
+                Int::class.javaPrimitiveType
+            )
+            setPreset.invoke(attrBuilder, MediaRecorder.AudioSource.REMOTE_SUBMIX)
+
+            val addTag = AudioAttributes.Builder::class.java.getMethod("addTag", String::class.java)
+            addTag.invoke(attrBuilder, "addr=$mixRegistration")
+            addTag.invoke(attrBuilder, "fixedVolume")
+            val attrs = attrBuilder.build()
+
+            val minBuf = AudioRecord.getMinBufferSize(
+                SAMPLE_RATE,
+                AudioFormat.CHANNEL_IN_STEREO,
+                AudioFormat.ENCODING_PCM_16BIT
+            ).coerceAtLeast(AUDIO_READ_BYTES * 2)
+
+            val recBuilder = AudioRecord.Builder()
+                .setAudioAttributes(attrs)
+                .setAudioFormat(format)
+                .setBufferSizeInBytes(minBuf * 4)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                recBuilder.setContext(ctx)
+            }
+            val rec = recBuilder.build()
+            dlog("Direct policy sink AudioRecord (addr=$mixRegistration): state=${rec.state}")
+            if (rec.state == AudioRecord.STATE_INITIALIZED) rec else {
+                rec.release()
+                null
+            }
+        } catch (t: Throwable) {
+            val root = t.cause ?: t
+            dlog("Direct policy sink fallback failed (addr=$mixRegistration): ${root.javaClass.simpleName}: ${root.message}")
+            null
+        }
     }
 
     @SuppressLint("MissingPermission")
@@ -917,6 +997,7 @@ class MirrorUserService : IMirrorUserService.Stub {
                 if (lowLatencyExtras) {
                     setInteger(MediaFormat.KEY_PRIORITY, 0)
                     setInteger(MediaFormat.KEY_LATENCY, 0)
+                    setInteger(MediaFormat.KEY_PREPEND_HEADER_TO_SYNC_FRAMES, 1)
                     setFloat("max-fps-to-encoder", fps.toFloat())
                 }
             }
