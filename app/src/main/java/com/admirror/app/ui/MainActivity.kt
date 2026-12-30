@@ -369,7 +369,11 @@ class MainActivity : AppCompatActivity() {
                 state.audioStreaming -> "Audio Only (48kHz PCM)"
                 else -> state.statusMessage
             }
-            binding.txtStatusDetail.text = streamTag
+            binding.txtStatusDetail.text = if (state.diagnosticInfo.isNotBlank()) {
+                "$streamTag\n${state.diagnosticInfo}"
+            } else {
+                streamTag
+            }
 
             // LAN URLs
             binding.txtHttpUrl.text = "http://${state.lanIp}:${state.httpPort}"

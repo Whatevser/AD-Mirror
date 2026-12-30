@@ -333,14 +333,26 @@ class MirrorForegroundService : Service() {
             }
             val err = try { userService.lastError } catch (_: Throwable) { "" }
             MirrorStateHolder.update {
-                it.copy(audioStreaming = false, statusMessage = "Audio failed: ${err.ifEmpty { "check Shizuku" }}")
+                it.copy(
+                    audioStreaming = false,
+                    statusMessage = "Audio failed",
+                    diagnosticInfo = err.ifEmpty { "Audio init failed (check Shizuku)" }
+                )
             }
+            server?.broadcastState()
             return
         }
 
+        val audioDiag = try { userService.lastError } catch (_: Throwable) { "" }
         audioReadFd = readFd
         audioReading.set(true)
-        MirrorStateHolder.update { it.copy(audioStreaming = true) }
+        MirrorStateHolder.update {
+            it.copy(
+                audioStreaming = true,
+                diagnosticInfo = audioDiag.ifEmpty { "Audio active" }
+            )
+        }
+        server?.broadcastState()
 
         audioReadThread = Thread({
             val dis = DataInputStream(ParcelFileDescriptor.AutoCloseInputStream(readFd))
@@ -430,6 +442,7 @@ class MirrorForegroundService : Service() {
                 }
 
                 if (started) {
+                    val vidDiag = try { userService.lastError } catch (_: Throwable) { "" }
                     videoReadFd = readFd
                     videoReading.set(true)
                     MirrorStateHolder.update {
@@ -437,7 +450,12 @@ class MirrorForegroundService : Service() {
                             videoStreaming = true,
                             activeVideoWidth = targetW,
                             activeVideoHeight = targetH,
-                            needsMediaProjectionFallback = false
+                            needsMediaProjectionFallback = false,
+                            diagnosticInfo = listOf(it.diagnosticInfo, vidDiag)
+                                .filter { s -> s.isNotBlank() }
+                                .distinct()
+                                .takeLast(2)
+                                .joinToString(" • ")
                         )
                     }
                     videoReadThread = Thread({
@@ -497,7 +515,8 @@ class MirrorForegroundService : Service() {
             it.copy(
                 videoStreaming = false,
                 needsMediaProjectionFallback = true,
-                statusMessage = "Video needs MediaProjection fallback${if (err.isNotEmpty()) " ($err)" else ""}"
+                statusMessage = "Video needs MediaProjection fallback",
+                diagnosticInfo = err.ifEmpty { "Shizuku virtual display unavailable" }
             )
         }
         server?.broadcastState()

@@ -1,8 +1,12 @@
 package com.admirror.app.shizuku
 
 import android.annotation.SuppressLint
+import android.app.Application
+import android.app.Instrumentation
+import android.content.AttributionSource
 import android.content.Context
 import android.content.ContextWrapper
+import android.content.pm.ApplicationInfo
 import android.graphics.Rect
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
@@ -20,14 +24,12 @@ import android.os.IBinder
 import android.os.ParcelFileDescriptor
 import android.os.PowerManager
 import android.os.Process
-import android.util.DisplayMetrics
 import android.util.Log
 import android.view.Display
 import android.view.Surface
 import androidx.annotation.Keep
 import com.admirror.app.IMirrorUserService
 import com.admirror.app.model.HardwareCodecDetector
-import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicBoolean
@@ -38,22 +40,24 @@ class MirrorUserService : IMirrorUserService.Stub {
 
     companion object {
         private const val TAG = "ADMirrorUserService"
+        private const val SHELL_PACKAGE_NAME = "com.android.shell"
         private const val SAMPLE_RATE = 48_000
         private const val CHANNELS = 2
         private const val BYTES_PER_SAMPLE = 2
         // 10ms chunk = 480 frames * 2 channels * 2 bytes = 1920 bytes
         private const val AUDIO_CHUNK_BYTES = (SAMPLE_RATE / 100) * CHANNELS * BYTES_PER_SAMPLE
 
-        private const val ROUTE_FLAG_RENDER = 0x1
-        private const val ROUTE_FLAG_LOOP_BACK = 0x2
-        private const val ROUTE_FLAG_LOOP_BACK_RENDER = ROUTE_FLAG_LOOP_BACK or ROUTE_FLAG_RENDER
-        private const val RULE_MATCH_ATTRIBUTE_USAGE = 0x1
-
         const val VIDEO_FLAG_KEYFRAME: Byte = 0x01
         const val VIDEO_FLAG_CONFIG: Byte = 0x02
     }
 
     private val baseContext: Context?
+
+    @Volatile
+    private var fakeContext: Context? = null
+
+    @Volatile
+    private var shellWorkaroundsApplied = false
 
     @Volatile
     private var lastError: String = ""
@@ -120,18 +124,105 @@ class MirrorUserService : IMirrorUserService.Stub {
         }
     }
 
-    private fun resolveShellContext(): Context? {
-        val ctx = baseContext ?: obtainSystemContext() ?: return null
-        val targetPkg = if (Process.myUid() == 2000) "com.android.shell" else "android"
-        try {
-            val pkgCtx = ctx.createPackageContext(targetPkg, Context.CONTEXT_IGNORE_SECURITY)
-            if (pkgCtx != null) return pkgCtx
-        } catch (t: Throwable) {
-            Log.d(TAG, "createPackageContext($targetPkg) fallback: ${t.message}")
-        }
-        return object : ContextWrapper(ctx) {
+    /**
+     * scrcpy-style FakeContext that reports packageName/opPackageName/AttributionSource as
+     * "com.android.shell" matching SHELL_UID (2000) so AudioPolicy, AudioRecord, and
+     * DisplayManager pass Android 12-15 AppOps & AttributionSource verification.
+     */
+    @Synchronized
+    private fun getShellFakeContext(): Context {
+        fakeContext?.let { return it }
+        val base = obtainSystemContext() ?: baseContext
+            ?: throw IllegalStateException("No system context available")
+        val targetPkg = if (Process.myUid() == Process.SHELL_UID) SHELL_PACKAGE_NAME else "android"
+        val uid = Process.myUid()
+
+        val wrapped = object : ContextWrapper(base) {
             override fun getPackageName(): String = targetPkg
             override fun getOpPackageName(): String = targetPkg
+            override fun getApplicationContext(): Context = this
+
+            override fun getAttributionSource(): AttributionSource {
+                return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    AttributionSource.Builder(uid)
+                        .setPackageName(targetPkg)
+                        .build()
+                } else {
+                    super.getAttributionSource()
+                }
+            }
+
+            override fun createPackageContext(packageName: String?, flags: Int): Context = this
+        }
+        fakeContext = wrapped
+        return wrapped
+    }
+
+    /**
+     * Applies scrcpy-style ActivityThread shell identity workarounds so hidden static AOSP APIs
+     * (DisplayManager.createVirtualDisplay, AudioManager.registerAudioPolicyStatic) resolve
+     * currentPackageName() == "com.android.shell" matching UID 2000.
+     */
+    @Synchronized
+    @SuppressLint("PrivateApi", "DiscouragedPrivateApi")
+    private fun ensureShellWorkarounds() {
+        if (shellWorkaroundsApplied) return
+        shellWorkaroundsApplied = true
+        val ctx = getShellFakeContext()
+        val targetPkg = if (Process.myUid() == Process.SHELL_UID) SHELL_PACKAGE_NAME else "android"
+
+        try {
+            val atClass = Class.forName("android.app.ActivityThread")
+            var at = atClass.getDeclaredMethod("currentActivityThread").invoke(null)
+            if (at == null) {
+                at = atClass.getDeclaredMethod("systemMain").invoke(null)
+            }
+            if (at == null) return
+
+            // Fill mConfigurationController on Android 12+ (needed on Samsung/OEM devices)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                try {
+                    val cfgField = atClass.getDeclaredField("mConfigurationController")
+                    cfgField.isAccessible = true
+                    if (cfgField.get(at) == null) {
+                        val cfgClass = Class.forName("android.app.ConfigurationController")
+                        val atInternalClass = Class.forName("android.app.ActivityThreadInternal")
+                        val ctor = cfgClass.getDeclaredConstructor(atInternalClass)
+                        ctor.isAccessible = true
+                        cfgField.set(at, ctor.newInstance(at))
+                    }
+                } catch (_: Throwable) {
+                }
+            }
+
+            // Fill mBoundApplication.appInfo.packageName = "com.android.shell"
+            try {
+                val appBindDataClass = Class.forName("android.app.ActivityThread\$AppBindData")
+                val ctor = appBindDataClass.getDeclaredConstructor()
+                ctor.isAccessible = true
+                val bindData = ctor.newInstance()
+                val appInfo = ApplicationInfo().apply { packageName = targetPkg }
+                val appInfoField = appBindDataClass.getDeclaredField("appInfo")
+                appInfoField.isAccessible = true
+                appInfoField.set(bindData, appInfo)
+                val boundField = atClass.getDeclaredField("mBoundApplication")
+                boundField.isAccessible = true
+                boundField.set(at, bindData)
+            } catch (t: Throwable) {
+                Log.d(TAG, "fillAppInfo skipped: ${t.message}")
+            }
+
+            // Fill mInitialApplication with FakeContext
+            try {
+                val app = Instrumentation.newApplication(Application::class.java, ctx)
+                val initAppField = atClass.getDeclaredField("mInitialApplication")
+                initAppField.isAccessible = true
+                initAppField.set(at, app)
+            } catch (t: Throwable) {
+                Log.d(TAG, "fillAppContext skipped: ${t.message}")
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "ensureShellWorkarounds warning: ${t.message}")
         }
     }
 
@@ -144,8 +235,9 @@ class MirrorUserService : IMirrorUserService.Stub {
             return false
         }
         stopAudio()
+        ensureShellWorkarounds()
 
-        val shellCtx = resolveShellContext()
+        val shellCtx = getShellFakeContext()
         val format = AudioFormat.Builder()
             .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
             .setSampleRate(SAMPLE_RATE)
@@ -160,32 +252,35 @@ class MirrorUserService : IMirrorUserService.Stub {
 
         var record: AudioRecord? = null
         var policy: Any? = null
+        var captureMode = ""
+        val errors = mutableListOf<String>()
 
-        // Strategy 1: Privileged AudioPolicy loopback (no MediaProjection needed; supports apps blocking capture)
-        if (shellCtx != null) {
-            val result = tryCreateAudioPolicyRecord(shellCtx, format)
+        // Strategy 1 (Android 13+ / API 33+): scrcpy AudioPlaybackCapture via AudioPolicy + registerAudioPolicyStatic
+        // Captures internal playback without muting phone speakers (ROUTE_FLAG_LOOP_BACK_RENDER),
+        // with fallback to ROUTE_FLAG_LOOP_BACK.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val result = tryCreateAudioPolicyRecord(shellCtx, format, errors)
             if (result != null) {
                 record = result.first
                 policy = result.second
+                captureMode = "AudioPolicy"
             }
         }
 
-        // Strategy 2: Direct REMOTE_SUBMIX AudioRecord fallback (uses CAPTURE_AUDIO_OUTPUT)
+        // Strategy 2 (Android 11-15 fallback): Direct REMOTE_SUBMIX AudioRecord with FakeContext AttributionSource
         if (record == null) {
-            record = tryCreateRemoteSubmixRecord(shellCtx, format, minBuf)
+            record = tryCreateRemoteSubmixRecord(shellCtx, format, minBuf * 2, errors)
+            if (record != null) {
+                captureMode = "REMOTE_SUBMIX"
+            }
         }
 
         if (record == null || record.state != AudioRecord.STATE_INITIALIZED) {
-            lastError = lastError.ifEmpty { "Failed to initialize privileged AudioRecord" }
-            try {
-                record?.release()
-            } catch (_: Throwable) {
-            }
-            unregisterAudioPolicy(shellCtx, policy)
-            try {
-                writeFd.close()
-            } catch (_: Throwable) {
-            }
+            lastError = "Audio init failed: ${errors.joinToString(" | ").ifEmpty { "STATE_UNINITIALIZED" }}"
+            Log.e(TAG, lastError)
+            try { record?.release() } catch (_: Throwable) {}
+            unregisterAudioPolicy(policy)
+            try { writeFd.close() } catch (_: Throwable) {}
             return false
         }
 
@@ -193,6 +288,7 @@ class MirrorUserService : IMirrorUserService.Stub {
         registeredAudioPolicy = policy
         audioFd = writeFd
         audioRunning.set(true)
+        lastError = "Audio OK ($captureMode)"
 
         val thread = Thread({
             Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
@@ -211,104 +307,125 @@ class MirrorUserService : IMirrorUserService.Stub {
                         out.write(header.array(), 0, 12)
                         out.write(pcmBuf, 0, read)
                     } else if (read < 0) {
-                        Log.w(TAG, "AudioRecord.read returned $read")
+                        lastError = "AudioRecord.read error $read ($captureMode)"
+                        Log.w(TAG, lastError)
                         break
                     }
                 }
             } catch (t: Throwable) {
                 if (audioRunning.get()) {
-                    lastError = "Audio capture error: ${t.message}"
+                    lastError = "Audio loop error ($captureMode): ${t.message}"
                     Log.e(TAG, lastError, t)
                 }
             } finally {
-                try {
-                    out.close()
-                } catch (_: Throwable) {
-                }
-                cleanupAudioResources(shellCtx)
+                try { out.close() } catch (_: Throwable) {}
+                cleanupAudioResources()
             }
         }, "ADMirror-AudioCapture")
         audioThread = thread
         thread.start()
-        lastError = ""
         return true
     }
 
-    @SuppressLint("PrivateApi")
+    @SuppressLint("PrivateApi", "DiscouragedPrivateApi")
     private fun tryCreateAudioPolicyRecord(
         ctx: Context,
-        format: AudioFormat
+        format: AudioFormat,
+        errors: MutableList<String>
     ): Pair<AudioRecord, Any>? {
-        val routeModes = intArrayOf(ROUTE_FLAG_LOOP_BACK_RENDER, ROUTE_FLAG_LOOP_BACK)
-        val audioManager = ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return null
+        val routeFlagNames = listOf("ROUTE_FLAG_LOOP_BACK_RENDER", "ROUTE_FLAG_LOOP_BACK")
 
-        for (routeFlags in routeModes) {
+        for (routeFlagName in routeFlagNames) {
             var policyObj: Any? = null
             try {
+                val ruleClass = Class.forName("android.media.audiopolicy.AudioMixingRule")
                 val ruleBuilderClass = Class.forName("android.media.audiopolicy.AudioMixingRule\$Builder")
-                val ruleBuilder = ruleBuilderClass.getDeclaredConstructor().newInstance()
-                val addRuleMethod = ruleBuilderClass.getMethod(
-                    "addRule",
-                    AudioAttributes::class.java,
-                    Int::class.javaPrimitiveType
-                )
-                val usages = intArrayOf(
-                    AudioAttributes.USAGE_MEDIA,
-                    AudioAttributes.USAGE_GAME,
-                    AudioAttributes.USAGE_UNKNOWN,
-                    AudioAttributes.USAGE_ASSISTANT,
+                val ruleBuilder = ruleBuilderClass.getConstructor().newInstance()
+
+                // setTargetMixRole(AudioMixingRule.MIX_ROLE_PLAYERS)
+                val mixRolePlayers = ruleClass.getField("MIX_ROLE_PLAYERS").getInt(null)
+                ruleBuilderClass.getMethod("setTargetMixRole", Int::class.javaPrimitiveType)
+                    .invoke(ruleBuilder, mixRolePlayers)
+
+                val usages = mutableListOf(
+                    AudioAttributes.USAGE_ALARM,
+                    AudioAttributes.USAGE_ASSISTANCE_ACCESSIBILITY,
                     AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE,
-                    AudioAttributes.USAGE_ASSISTANCE_SONIFICATION
+                    AudioAttributes.USAGE_ASSISTANCE_SONIFICATION,
+                    AudioAttributes.USAGE_ASSISTANT,
+                    AudioAttributes.USAGE_GAME,
+                    AudioAttributes.USAGE_MEDIA,
+                    AudioAttributes.USAGE_NOTIFICATION,
+                    AudioAttributes.USAGE_NOTIFICATION_EVENT,
+                    AudioAttributes.USAGE_NOTIFICATION_RINGTONE,
+                    AudioAttributes.USAGE_UNKNOWN,
+                    AudioAttributes.USAGE_VOICE_COMMUNICATION_SIGNALLING
+                )
+
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    usages.add(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                    try {
+                        ruleBuilderClass.getMethod(
+                            "voiceCommunicationCaptureAllowed",
+                            Boolean::class.javaPrimitiveType
+                        ).invoke(ruleBuilder, true)
+                    } catch (_: Throwable) {
+                    }
+                }
+
+                val ruleMatchUsage = ruleClass.getField("RULE_MATCH_ATTRIBUTE_USAGE").getInt(null)
+                val addMixRule = ruleBuilderClass.getMethod(
+                    "addMixRule",
+                    Int::class.javaPrimitiveType,
+                    Any::class.java
                 )
                 for (usage in usages) {
                     val attrs = AudioAttributes.Builder().setUsage(usage).build()
-                    addRuleMethod.invoke(ruleBuilder, attrs, RULE_MATCH_ATTRIBUTE_USAGE)
-                }
-                // Allow capturing privileged streams if method exists
-                try {
-                    val allowVoice = ruleBuilderClass.getMethod(
-                        "voiceCommunicationCaptureAllowed",
-                        Boolean::class.javaPrimitiveType
-                    )
-                    allowVoice.invoke(ruleBuilder, true)
-                } catch (_: Throwable) {
+                    addMixRule.invoke(ruleBuilder, ruleMatchUsage, attrs)
                 }
                 val mixingRule = ruleBuilderClass.getMethod("build").invoke(ruleBuilder)
 
                 val mixClass = Class.forName("android.media.audiopolicy.AudioMix")
                 val mixBuilderClass = Class.forName("android.media.audiopolicy.AudioMix\$Builder")
-                val mixingRuleClass = Class.forName("android.media.audiopolicy.AudioMixingRule")
-                val mixBuilder = mixBuilderClass.getDeclaredConstructor(mixingRuleClass).newInstance(mixingRule)
+                val mixBuilder = mixBuilderClass.getConstructor(ruleClass).newInstance(mixingRule)
                 mixBuilderClass.getMethod("setFormat", AudioFormat::class.java).invoke(mixBuilder, format)
-                mixBuilderClass.getMethod("setRouteFlags", Int::class.javaPrimitiveType).invoke(mixBuilder, routeFlags)
+                val routeFlags = mixClass.getField(routeFlagName).getInt(null)
+                mixBuilderClass.getMethod("setRouteFlags", Int::class.javaPrimitiveType)
+                    .invoke(mixBuilder, routeFlags)
                 val audioMix = mixBuilderClass.getMethod("build").invoke(mixBuilder)
 
                 val policyClass = Class.forName("android.media.audiopolicy.AudioPolicy")
                 val policyBuilderClass = Class.forName("android.media.audiopolicy.AudioPolicy\$Builder")
-                val policyBuilder = policyBuilderClass.getDeclaredConstructor(Context::class.java).newInstance(ctx)
+                val policyBuilder = policyBuilderClass.getConstructor(Context::class.java).newInstance(ctx)
                 policyBuilderClass.getMethod("addMix", mixClass).invoke(policyBuilder, audioMix)
                 policyObj = policyBuilderClass.getMethod("build").invoke(policyBuilder)
 
-                val registerMethod = AudioManager::class.java.getMethod("registerAudioPolicy", policyClass)
-                val status = registerMethod.invoke(audioManager, policyObj) as Int
+                // Exact scrcpy method: static AudioManager.registerAudioPolicyStatic(audioPolicy)
+                val registerStatic = AudioManager::class.java.getDeclaredMethod(
+                    "registerAudioPolicyStatic",
+                    policyClass
+                )
+                registerStatic.isAccessible = true
+                val status = registerStatic.invoke(null, policyObj) as Int
                 if (status != 0) {
-                    Log.w(TAG, "registerAudioPolicy(flags=$routeFlags) failed with status=$status")
+                    errors.add("AudioPolicy($routeFlagName) status=$status")
                     continue
                 }
 
                 val createSink = policyClass.getMethod("createAudioRecordSink", mixClass)
                 val record = createSink.invoke(policyObj, audioMix) as? AudioRecord
                 if (record != null && record.state == AudioRecord.STATE_INITIALIZED) {
-                    Log.i(TAG, "AudioPolicy loopback initialized (routeFlags=$routeFlags)")
+                    Log.i(TAG, "AudioPolicy loopback initialized ($routeFlagName)")
                     return record to policyObj!!
                 }
+                errors.add("AudioPolicy($routeFlagName) sink uninitialized")
                 record?.release()
-                unregisterAudioPolicy(ctx, policyObj)
+                unregisterAudioPolicy(policyObj)
             } catch (t: Throwable) {
-                val msg = t.cause?.message ?: t.message
-                Log.w(TAG, "AudioPolicy attempt (flags=$routeFlags) failed: $msg")
-                lastError = "AudioPolicy: $msg"
-                unregisterAudioPolicy(ctx, policyObj)
+                val msg = t.cause?.message ?: t.message ?: t.javaClass.simpleName
+                Log.w(TAG, "AudioPolicy($routeFlagName) failed: $msg")
+                errors.add("AudioPolicy($routeFlagName): $msg")
+                unregisterAudioPolicy(policyObj)
             }
         }
         return null
@@ -316,16 +433,17 @@ class MirrorUserService : IMirrorUserService.Stub {
 
     @SuppressLint("MissingPermission")
     private fun tryCreateRemoteSubmixRecord(
-        ctx: Context?,
+        ctx: Context,
         format: AudioFormat,
-        bufferSize: Int
+        bufferSize: Int,
+        errors: MutableList<String>
     ): AudioRecord? {
         return try {
             val builder = AudioRecord.Builder()
                 .setAudioSource(MediaRecorder.AudioSource.REMOTE_SUBMIX)
                 .setAudioFormat(format)
                 .setBufferSizeInBytes(bufferSize)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && ctx != null) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 builder.setContext(ctx)
             }
             val rec = builder.build()
@@ -333,68 +451,56 @@ class MirrorUserService : IMirrorUserService.Stub {
                 Log.i(TAG, "REMOTE_SUBMIX AudioRecord initialized")
                 rec
             } else {
+                errors.add("REMOTE_SUBMIX uninitialized")
                 rec.release()
                 null
             }
         } catch (t: Throwable) {
-            lastError = "REMOTE_SUBMIX failed: ${t.message}"
-            Log.e(TAG, lastError, t)
+            val msg = t.cause?.message ?: t.message ?: t.javaClass.simpleName
+            errors.add("REMOTE_SUBMIX: $msg")
+            Log.e(TAG, "REMOTE_SUBMIX failed: $msg", t)
             null
         }
     }
 
-    private fun unregisterAudioPolicy(ctx: Context?, policy: Any?) {
-        if (ctx == null || policy == null) return
+    @SuppressLint("PrivateApi", "DiscouragedPrivateApi")
+    private fun unregisterAudioPolicy(policy: Any?) {
+        if (policy == null) return
         try {
-            val audioManager = ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
             val policyClass = Class.forName("android.media.audiopolicy.AudioPolicy")
-            val unregister = AudioManager::class.java.getMethod("unregisterAudioPolicy", policyClass)
-            unregister.invoke(audioManager, policy)
+            val unregister = AudioManager::class.java.getDeclaredMethod(
+                "unregisterAudioPolicyAsyncStatic",
+                policyClass
+            )
+            unregister.isAccessible = true
+            unregister.invoke(null, policy)
         } catch (_: Throwable) {
         }
     }
 
     @Synchronized
-    private fun cleanupAudioResources(ctx: Context?) {
+    private fun cleanupAudioResources() {
         audioRunning.set(false)
-        try {
-            audioRecord?.stop()
-        } catch (_: Throwable) {
-        }
-        try {
-            audioRecord?.release()
-        } catch (_: Throwable) {
-        }
+        try { audioRecord?.stop() } catch (_: Throwable) {}
+        try { audioRecord?.release() } catch (_: Throwable) {}
         audioRecord = null
-        unregisterAudioPolicy(ctx ?: resolveShellContext(), registeredAudioPolicy)
+        unregisterAudioPolicy(registeredAudioPolicy)
         registeredAudioPolicy = null
-        try {
-            audioFd?.close()
-        } catch (_: Throwable) {
-        }
+        try { audioFd?.close() } catch (_: Throwable) {}
         audioFd = null
     }
 
     override fun stopAudio() {
         audioRunning.set(false)
-        try {
-            audioRecord?.stop()
-        } catch (_: Throwable) {
-        }
-        try {
-            audioFd?.close()
-        } catch (_: Throwable) {
-        }
+        try { audioRecord?.stop() } catch (_: Throwable) {}
+        try { audioFd?.close() } catch (_: Throwable) {}
         audioThread?.let { t ->
             if (t != Thread.currentThread()) {
-                try {
-                    t.join(500)
-                } catch (_: InterruptedException) {
-                }
+                try { t.join(500) } catch (_: InterruptedException) {}
             }
         }
         audioThread = null
-        cleanupAudioResources(resolveShellContext())
+        cleanupAudioResources()
     }
 
     // ==================== PRIVILEGED VIDEO CAPTURE + HARDWARE ENCODE ====================
@@ -412,6 +518,7 @@ class MirrorUserService : IMirrorUserService.Stub {
             return false
         }
         stopVideo()
+        ensureShellWorkarounds()
 
         val safeW = (width and 0xFFFFFFF0.toInt()).coerceIn(256, 4096)
         val safeH = (height and 0xFFFFFFF0.toInt()).coerceIn(256, 4096)
@@ -420,10 +527,7 @@ class MirrorUserService : IMirrorUserService.Stub {
 
         val codec = createAndConfigureHardwareEncoder(mimeType, safeW, safeH, safeBitrate, safeFps)
         if (codec == null) {
-            try {
-                writeFd.close()
-            } catch (_: Throwable) {
-            }
+            try { writeFd.close() } catch (_: Throwable) {}
             return false
         }
 
@@ -432,23 +536,16 @@ class MirrorUserService : IMirrorUserService.Stub {
         } catch (t: Throwable) {
             lastError = "createInputSurface failed: ${t.message}"
             codec.release()
-            try {
-                writeFd.close()
-            } catch (_: Throwable) {
-            }
+            try { writeFd.close() } catch (_: Throwable) {}
             return false
         }
 
-        val shellCtx = resolveShellContext()
-        val displayCreated = createMirrorDisplay(shellCtx, safeW, safeH, inputSurface)
-        if (!displayCreated) {
-            lastError = lastError.ifEmpty { "Failed to create privileged virtual display" }
+        val displayMode = createMirrorDisplay(safeW, safeH, inputSurface)
+        if (displayMode == null) {
+            lastError = lastError.ifEmpty { "Failed to create privileged mirror display" }
             inputSurface.release()
             codec.release()
-            try {
-                writeFd.close()
-            } catch (_: Throwable) {
-            }
+            try { writeFd.close() } catch (_: Throwable) {}
             return false
         }
 
@@ -456,6 +553,7 @@ class MirrorUserService : IMirrorUserService.Stub {
         videoInputSurface = inputSurface
         videoFd = writeFd
         videoRunning.set(true)
+        lastError = "Video OK ($displayMode)"
 
         val thread = Thread({
             Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY)
@@ -475,7 +573,7 @@ class MirrorUserService : IMirrorUserService.Stub {
                                 val data = ByteArray(bufferInfo.size)
                                 outBuf.get(data)
 
-                                var flags: Int = 0
+                                var flags = 0
                                 if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0) {
                                     flags = flags or VIDEO_FLAG_KEYFRAME.toInt()
                                 }
@@ -493,8 +591,6 @@ class MirrorUserService : IMirrorUserService.Stub {
                         } finally {
                             codec.releaseOutputBuffer(index, false)
                         }
-                    } else if (index == MediaCodec.INFO_TRY_AGAIN_LATER) {
-                        // continue
                     }
                 }
             } catch (t: Throwable) {
@@ -503,16 +599,12 @@ class MirrorUserService : IMirrorUserService.Stub {
                     Log.e(TAG, lastError, t)
                 }
             } finally {
-                try {
-                    out.close()
-                } catch (_: Throwable) {
-                }
+                try { out.close() } catch (_: Throwable) {}
                 cleanupVideoResources()
             }
         }, "ADMirror-VideoEncode")
         videoThread = thread
         thread.start()
-        lastError = ""
         return true
     }
 
@@ -539,8 +631,7 @@ class MirrorUserService : IMirrorUserService.Stub {
             }
         }
 
-        val attempts = listOf(true, false)
-        for (extras in attempts) {
+        for (extras in listOf(true, false)) {
             var codec: MediaCodec? = null
             try {
                 codec = if (hwName != null) {
@@ -549,81 +640,56 @@ class MirrorUserService : IMirrorUserService.Stub {
                     MediaCodec.createEncoderByType(mimeType)
                 }
                 codec.configure(buildFormat(extras), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-                Log.i(TAG, "Configured encoder ${hwName ?: mimeType} ${width}x${height}@${fps}fps ${bitrateBps}bps (extras=$extras)")
+                Log.i(TAG, "Configured encoder ${hwName ?: mimeType} ${width}x${height}@${fps}fps ${bitrateBps}bps")
                 return codec
             } catch (t: Throwable) {
                 lastError = "MediaCodec configure failed ($mimeType): ${t.message}"
                 Log.w(TAG, lastError)
-                try {
-                    codec?.release()
-                } catch (_: Throwable) {
-                }
+                try { codec?.release() } catch (_: Throwable) {}
             }
         }
         return null
     }
 
+    /**
+     * Exact scrcpy screen-mirroring sequence:
+     * 1) Static DisplayManager.createVirtualDisplay(name, width, height, displayIdToMirror, surface)
+     * 2) SurfaceControl.createDisplay("AD-Mirror", secure) + setDisplaySurface/Projection/LayerStack
+     * Note: Never calls the public 6-arg dm.createVirtualDisplay(AUTO_MIRROR) because AOSP strips
+     * AUTO_MIRROR without MediaProjection, resulting in a blank black virtual display.
+     */
     @SuppressLint("PrivateApi")
     private fun createMirrorDisplay(
-        shellCtx: Context?,
         width: Int,
         height: Int,
         surface: Surface
-    ): Boolean {
-        // Path 1: AOSP hidden DisplayManager.createVirtualDisplay(String, int, int, int, Surface) (scrcpy path for Android 11-15)
-        if (shellCtx != null) {
-            try {
-                val dm = shellCtx.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
-                if (dm != null) {
-                    val method = DisplayManager::class.java.getMethod(
-                        "createVirtualDisplay",
-                        String::class.java,
-                        Int::class.javaPrimitiveType,
-                        Int::class.javaPrimitiveType,
-                        Int::class.javaPrimitiveType,
-                        Surface::class.java
-                    )
-                    val vd = method.invoke(dm, "AD-Mirror", width, height, Display.DEFAULT_DISPLAY, surface) as? VirtualDisplay
-                    if (vd != null) {
-                        virtualDisplay = vd
-                        Log.i(TAG, "VirtualDisplay created via DisplayManager hidden 5-arg API")
-                        return true
-                    }
-                }
-            } catch (t: Throwable) {
-                val msg = t.cause?.message ?: t.message
-                Log.w(TAG, "DisplayManager 5-arg virtual display failed: $msg")
-                lastError = "DisplayManager: $msg"
-            }
+    ): String? {
+        val errors = mutableListOf<String>()
 
-            // Path 2: DisplayManager public createVirtualDisplay with AUTO_MIRROR flag (works with shell permissions on Android 11-15)
-            try {
-                val dm = shellCtx.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
-                if (dm != null) {
-                    val flags = DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR or
-                        DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC
-                    val vd = dm.createVirtualDisplay(
-                        "AD-Mirror",
-                        width,
-                        height,
-                        DisplayMetrics.DENSITY_DEFAULT,
-                        surface,
-                        flags
-                    )
-                    if (vd != null) {
-                        virtualDisplay = vd
-                        Log.i(TAG, "VirtualDisplay created via DisplayManager AUTO_MIRROR")
-                        return true
-                    }
-                }
-            } catch (t: Throwable) {
-                val msg = t.cause?.message ?: t.message
-                Log.w(TAG, "DisplayManager AUTO_MIRROR failed: $msg")
-                lastError = "DisplayManager(AUTO_MIRROR): $msg"
+        // Path 1: Static DisplayManager.createVirtualDisplay(String, int, int, int, Surface) (scrcpy Android 14-15+)
+        try {
+            val method = DisplayManager::class.java.getMethod(
+                "createVirtualDisplay",
+                String::class.java,
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                Surface::class.java
+            )
+            val vd = method.invoke(null, "AD-Mirror", width, height, Display.DEFAULT_DISPLAY, surface) as? VirtualDisplay
+            if (vd != null) {
+                virtualDisplay = vd
+                Log.i(TAG, "Mirror display created via static DisplayManager.createVirtualDisplay")
+                return "DisplayManager"
             }
+            errors.add("DisplayManager static returned null")
+        } catch (t: Throwable) {
+            val msg = t.cause?.message ?: t.message ?: t.javaClass.simpleName
+            Log.w(TAG, "Static DisplayManager.createVirtualDisplay failed: $msg")
+            errors.add("DisplayManager: $msg")
         }
 
-        // Path 3: SurfaceControl.createDisplay (Android 11-13 & root on Android 14/15)
+        // Path 2: SurfaceControl.createDisplay (scrcpy Android 11-13 & root)
         try {
             val scClass = Class.forName("android.view.SurfaceControl")
             val createDisplay = scClass.getMethod(
@@ -655,16 +721,18 @@ class MirrorUserService : IMirrorUserService.Stub {
                     scClass.getMethod("closeTransaction").invoke(null)
                 }
                 surfaceControlDisplayToken = token
-                Log.i(TAG, "Virtual display created via SurfaceControl (secure=$secure)")
-                return true
+                Log.i(TAG, "Mirror display created via SurfaceControl (secure=$secure)")
+                return "SurfaceControl"
             }
+            errors.add("SurfaceControl returned null")
         } catch (t: Throwable) {
-            val msg = t.cause?.message ?: t.message
+            val msg = t.cause?.message ?: t.message ?: t.javaClass.simpleName
             Log.w(TAG, "SurfaceControl.createDisplay failed: $msg")
-            lastError = "SurfaceControl: $msg"
+            errors.add("SurfaceControl: $msg")
         }
 
-        return false
+        lastError = "Mirror display failed: ${errors.joinToString(" | ")}"
+        return null
     }
 
     override fun requestKeyFrame() {
@@ -680,10 +748,7 @@ class MirrorUserService : IMirrorUserService.Stub {
     @Synchronized
     private fun cleanupVideoResources() {
         videoRunning.set(false)
-        try {
-            virtualDisplay?.release()
-        } catch (_: Throwable) {
-        }
+        try { virtualDisplay?.release() } catch (_: Throwable) {}
         virtualDisplay = null
 
         surfaceControlDisplayToken?.let { token ->
@@ -695,41 +760,23 @@ class MirrorUserService : IMirrorUserService.Stub {
         }
         surfaceControlDisplayToken = null
 
-        try {
-            videoCodec?.stop()
-        } catch (_: Throwable) {
-        }
-        try {
-            videoCodec?.release()
-        } catch (_: Throwable) {
-        }
+        try { videoCodec?.stop() } catch (_: Throwable) {}
+        try { videoCodec?.release() } catch (_: Throwable) {}
         videoCodec = null
 
-        try {
-            videoInputSurface?.release()
-        } catch (_: Throwable) {
-        }
+        try { videoInputSurface?.release() } catch (_: Throwable) {}
         videoInputSurface = null
 
-        try {
-            videoFd?.close()
-        } catch (_: Throwable) {
-        }
+        try { videoFd?.close() } catch (_: Throwable) {}
         videoFd = null
     }
 
     override fun stopVideo() {
         videoRunning.set(false)
-        try {
-            videoFd?.close()
-        } catch (_: Throwable) {
-        }
+        try { videoFd?.close() } catch (_: Throwable) {}
         videoThread?.let { t ->
             if (t != Thread.currentThread()) {
-                try {
-                    t.join(700)
-                } catch (_: InterruptedException) {
-                }
+                try { t.join(700) } catch (_: InterruptedException) {}
             }
         }
         videoThread = null
@@ -738,10 +785,27 @@ class MirrorUserService : IMirrorUserService.Stub {
 
     // ==================== DISPLAY INFO, CODECS & DOZE ====================
 
+    @SuppressLint("PrivateApi")
     override fun getDisplayInfo(): IntArray {
+        // Prefer DisplayManagerGlobal.getDisplayInfo(0) (exact scrcpy path)
         try {
-            val ctx = resolveShellContext()
-            val dm = ctx?.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+            val dmgClass = Class.forName("android.hardware.display.DisplayManagerGlobal")
+            val dmg = dmgClass.getDeclaredMethod("getInstance").invoke(null)
+            val info = dmgClass.getMethod("getDisplayInfo", Int::class.javaPrimitiveType)
+                .invoke(dmg, Display.DEFAULT_DISPLAY)
+            if (info != null) {
+                val w = info.javaClass.getField("logicalWidth").getInt(info)
+                val h = info.javaClass.getField("logicalHeight").getInt(info)
+                val rot = info.javaClass.getField("rotation").getInt(info)
+                if (w > 0 && h > 0) return intArrayOf(w, h, rot)
+            }
+        } catch (t: Throwable) {
+            Log.d(TAG, "DisplayManagerGlobal.getDisplayInfo fallback: ${t.message}")
+        }
+
+        try {
+            val ctx = getShellFakeContext()
+            val dm = ctx.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
             val display = dm?.getDisplay(Display.DEFAULT_DISPLAY)
             if (display != null) {
                 val mode = display.mode
@@ -782,7 +846,7 @@ class MirrorUserService : IMirrorUserService.Stub {
     override fun isDozeWhitelisted(packageName: String?): Boolean {
         if (packageName.isNullOrBlank()) return false
         return try {
-            val pm = resolveShellContext()?.getSystemService(Context.POWER_SERVICE) as? PowerManager
+            val pm = getShellFakeContext().getSystemService(Context.POWER_SERVICE) as? PowerManager
             if (pm != null) {
                 pm.isIgnoringBatteryOptimizations(packageName)
             } else {

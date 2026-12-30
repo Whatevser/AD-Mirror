@@ -148,6 +148,7 @@
     </div>
     <div class="stats">
       <span>Format: <strong>48 kHz · 16-bit Stereo PCM</strong></span>
+      <span>Audio Rx: <strong id="audioRxStat">0 KB/s</strong></span>
       <span>Status: <strong id="serverStatus">Ready</strong></span>
     </div>
   </section>
@@ -232,6 +233,7 @@
   const audioEngineEl = document.getElementById('audioEngine');
   const rttValEl = document.getElementById('rttVal');
   const bufValEl = document.getElementById('bufVal');
+  const audioRxStatEl = document.getElementById('audioRxStat');
   const serverStatusEl = document.getElementById('serverStatus');
 
   const videoToggle = document.getElementById('videoToggle');
@@ -263,6 +265,9 @@
   let workletNode = null;
   let useWorklet = false;
   let nextPlayTime = 0;
+  let audioBytesWindow = 0;
+  let audioPeakWindow = 0;
+  let lastAudioStatTick = performance.now();
 
   // Video decoding state (WebCodecs)
   const hasWebCodecs = typeof VideoDecoder !== 'undefined' && typeof EncodedVideoChunk !== 'undefined';
@@ -356,6 +361,22 @@
 
   function feedPcmAudio(arrayBuffer, byteOffset, byteLength) {
     if (!playing || !audioCtx) return;
+
+    audioBytesWindow += byteLength;
+    const sampleView = new Int16Array(arrayBuffer, byteOffset, byteLength >> 1);
+    for (let i = 0; i < sampleView.length; i += 16) {
+      const a = Math.abs(sampleView[i]);
+      if (a > audioPeakWindow) audioPeakWindow = a;
+    }
+    const nowMs = performance.now();
+    if (nowMs - lastAudioStatTick >= 1000) {
+      const kbps = Math.round((audioBytesWindow / 1024) * 1000 / (nowMs - lastAudioStatTick));
+      const sig = audioPeakWindow > 8 ? 'Signal' : 'Silent';
+      audioRxStatEl.textContent = `${kbps} KB/s (${sig})`;
+      audioBytesWindow = 0;
+      audioPeakWindow = 0;
+      lastAudioStatTick = nowMs;
+    }
 
     if (useWorklet && workletNode) {
       // Slice exact PCM payload and transfer zero-copy to AudioWorklet
@@ -465,6 +486,7 @@
       },
       error: (err) => {
         console.warn('VideoDecoder error, resetting:', err);
+        videoStats.textContent = 'Decoder err: ' + (err && err.message ? err.message : err);
         resetVideoDecoder();
         sendJson({ type: 'request_keyframe' });
       }
@@ -480,9 +502,11 @@
       decoderConfigured = true;
       currentDecoderCodecKey = key;
       waitingForKeyFrame = true;
+      videoStats.textContent = `Configured ${codecStr} ${width}×${height}`;
       return true;
     } catch (err) {
       console.error('VideoDecoder.configure failed for', codecStr, err);
+      videoStats.textContent = `Unsupported codec: ${codecStr}`;
       return false;
     }
   }
@@ -505,7 +529,7 @@
     if (isConfig) {
       cachedConfigBytes = new Uint8Array(payload);
       ensureVideoDecoder(codecWireId, width, height, cachedConfigBytes);
-      return;
+      if (!isKey) return;
     }
 
     if (!decoderConfigured) {
@@ -558,7 +582,8 @@
   function applyStateMessage(msg) {
     if (msg.server) {
       serverInfo = msg.server;
-      serverStatusEl.textContent = msg.server.statusMessage || 'Connected';
+      const diag = msg.server.diagnosticInfo ? ` (${msg.server.diagnosticInfo})` : '';
+      serverStatusEl.textContent = (msg.server.statusMessage || 'Connected') + diag;
       updateWebCodecsNotice();
     }
     if (msg.video) {

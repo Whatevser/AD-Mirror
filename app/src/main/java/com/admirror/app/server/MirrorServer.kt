@@ -394,6 +394,7 @@ class MirrorServer(
                 put("clients", clients.size)
                 put("shizukuReady", s.shizukuStatus == ShizukuStatus.READY)
                 put("statusMessage", s.statusMessage)
+                put("diagnosticInfo", s.diagnosticInfo)
             })
         }
     }

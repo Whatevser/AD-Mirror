@@ -28,6 +28,7 @@ data class MirrorUiState(
     val availableCodecs: List<VideoCodec> = listOf(VideoCodec.H264),
     val videoSettings: VideoSettings = VideoSettings(),
     val statusMessage: String = "Idle",
+    val diagnosticInfo: String = "",
     val needsMediaProjectionFallback: Boolean = false
 )
 
