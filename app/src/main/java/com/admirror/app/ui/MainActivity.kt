@@ -23,6 +23,9 @@ import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
@@ -70,12 +73,35 @@ class MainActivity : AppCompatActivity() {
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
 
+        applySystemBarInsets()
         ShizukuBridge.init(this)
         refreshLanIpAndDoze()
         requestNotificationPermissionIfNeeded()
         setupStaticSpinners()
         setupListeners()
         observeState()
+    }
+
+    private fun applySystemBarInsets() {
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        WindowCompat.getInsetsController(window, window.decorView).apply {
+            isAppearanceLightStatusBars = false
+            isAppearanceLightNavigationBars = false
+        }
+        val basePad = (16 * resources.displayMetrics.density).toInt()
+        ViewCompat.setOnApplyWindowInsetsListener(binding.mainContentContainer) { view, windowInsets ->
+            val bars = windowInsets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+            )
+            view.setPadding(
+                basePad + bars.left,
+                basePad + bars.top,
+                basePad + bars.right,
+                basePad + bars.bottom
+            )
+            windowInsets
+        }
+        ViewCompat.requestApplyInsets(binding.mainContentContainer)
     }
 
     override fun onResume() {
@@ -160,6 +186,10 @@ class MainActivity : AppCompatActivity() {
             toggleDozeWhitelist(isChecked)
         }
 
+        binding.btnOpenAppSettings.setOnClickListener {
+            openAppSettings()
+        }
+
         binding.btnMediaProjectionFallback.setOnClickListener {
             val mgr = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
             mediaProjectionLauncher.launch(mgr.createScreenCaptureIntent())
@@ -240,9 +270,14 @@ class MainActivity : AppCompatActivity() {
         if (ShizukuBridge.getService() != null) {
             lifecycleScope.launch(Dispatchers.IO) {
                 val ok = ShizukuBridge.setDozeWhitelist(packageName, enable)
+                val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+                val actual = pm.isIgnoringBatteryOptimizations(packageName)
+                MirrorStateHolder.update { it.copy(dozeWhitelisted = actual) }
                 runOnUiThread {
-                    val msg = if (ok) {
-                        if (enable) "Added to Doze whitelist via Shizuku" else "Removed from Doze whitelist"
+                    val msg = if (ok && actual == enable) {
+                        if (enable) "Added to Doze whitelist via Shizuku" else "Removed from Doze whitelist via Shizuku"
+                    } else if (!enable && actual) {
+                        "Could not remove via Shizuku — use App Settings -> Battery"
                     } else {
                         "Failed to update Doze whitelist"
                     }
@@ -256,11 +291,24 @@ class MainActivity : AppCompatActivity() {
                 }
                 startActivity(intent)
             } catch (_: Throwable) {
-                Toast.makeText(this, "Grant Shizuku first for automatic Doze whitelist", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "Grant Shizuku or use App Settings -> Battery", Toast.LENGTH_SHORT).show()
                 refreshLanIpAndDoze()
             }
         } else {
+            Toast.makeText(this, "Without Shizuku, disable Unrestricted Battery in App Settings", Toast.LENGTH_LONG).show()
+            openAppSettings()
             refreshLanIpAndDoze()
+        }
+    }
+
+    private fun openAppSettings() {
+        try {
+            val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                data = Uri.parse("package:$packageName")
+            }
+            startActivity(intent)
+        } catch (_: Throwable) {
+            Toast.makeText(this, "Unable to open App Settings", Toast.LENGTH_SHORT).show()
         }
     }
 
