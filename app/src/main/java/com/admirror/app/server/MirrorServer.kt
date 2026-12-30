@@ -3,11 +3,13 @@ package com.admirror.app.server
 import android.content.Context
 import android.util.Base64
 import android.util.Log
+import com.admirror.app.model.DebugLog
 import com.admirror.app.model.MirrorStateHolder
 import com.admirror.app.model.ResolutionPreset
 import com.admirror.app.model.ShizukuStatus
 import com.admirror.app.model.VideoCodec
 import com.admirror.app.model.VideoSettings
+import com.admirror.app.shizuku.ShizukuBridge
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
@@ -222,6 +224,11 @@ class MirrorServer(
                 "/api/info" -> {
                     val json = buildStateJson().toString().toByteArray(Charsets.UTF_8)
                     sendHttp(output, 200, "application/json; charset=utf-8", json, method == "HEAD")
+                }
+                "/api/debug" -> {
+                    ShizukuBridge.syncRemoteDebugLogs()
+                    val text = DebugLog.buildFullReport().toByteArray(Charsets.UTF_8)
+                    sendHttp(output, 200, "text/plain; charset=utf-8", text, method == "HEAD")
                 }
                 "/cert.pem" -> {
                     if (currentCertPem.isNotEmpty()) {

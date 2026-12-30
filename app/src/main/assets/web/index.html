@@ -216,6 +216,25 @@
       </div>
     </details>
   </section>
+
+  <section class="card">
+    <details id="debugDetails">
+      <summary>
+        <span>Debug Log &amp; Shizuku Probe</span>
+        <span class="chev">▼</span>
+      </summary>
+      <div style="margin-top:12px;display:flex;flex-direction:column;gap:10px;">
+        <div class="row">
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button id="fetchServerDebugBtn" class="btn secondary sm">Fetch Phone Debug Log</button>
+            <button id="copyWebDebugBtn" class="btn secondary sm">Copy All</button>
+            <button id="clearWebDebugBtn" class="btn secondary sm">Clear</button>
+          </div>
+        </div>
+        <pre id="debugConsole" style="background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:12px;font-size:0.76rem;line-height:1.45;color:var(--text);max-height:320px;overflow:auto;white-space:pre-wrap;word-break:break-word;"></pre>
+      </div>
+    </details>
+  </section>
 </div>
 
 <script>
@@ -252,6 +271,26 @@
   const videoCtx = videoCanvas.getContext('2d');
   const videoStats = document.getElementById('videoStats');
   const fullscreenBtn = document.getElementById('fullscreenBtn');
+  const debugConsole = document.getElementById('debugConsole');
+  const fetchServerDebugBtn = document.getElementById('fetchServerDebugBtn');
+  const copyWebDebugBtn = document.getElementById('copyWebDebugBtn');
+  const clearWebDebugBtn = document.getElementById('clearWebDebugBtn');
+
+  const webDebugLines = [];
+  let lastServerDebugText = '';
+  function logDebug(msg) {
+    const ts = new Date().toISOString().substring(11, 23);
+    webDebugLines.push(`[${ts}] [Web] ${msg}`);
+    if (webDebugLines.length > 150) webDebugLines.shift();
+    renderDebugConsole();
+  }
+  function renderDebugConsole() {
+    let text = '=== BROWSER CLIENT LOGS ===\n' + (webDebugLines.join('\n') || '(none)');
+    if (lastServerDebugText) {
+      text += '\n\n' + lastServerDebugText;
+    }
+    debugConsole.textContent = text;
+  }
 
   let ws = null;
   let playing = false;
@@ -428,20 +467,24 @@
           const p = bytes[i + startLen + 1].toString(16).padStart(2, '0');
           const c = bytes[i + startLen + 2].toString(16).padStart(2, '0');
           const l = bytes[i + startLen + 3].toString(16).padStart(2, '0');
-          return `avc1.${p}${c}${l}`.toUpperCase();
+          // IMPORTANT: WebCodecs requires lowercase "avc1." prefix + uppercase hex profile/constraints/level
+          return `avc1.${(p + c + l).toUpperCase()}`;
         }
       }
     }
     return 'avc1.42E028';
   }
 
-  function resolveCodecString(codecWireId, configBytes) {
+  function resolveCodecCandidates(codecWireId, configBytes) {
     switch (codecWireId) {
-      case 0: return configBytes ? parseAvcCodecStringFromAnnexB(configBytes) : 'avc1.42E028';
-      case 1: return 'hev1.1.6.L120.90';
-      case 2: return 'vp09.00.41.08';
-      case 3: return 'av01.0.08M.08';
-      default: return 'avc1.42E028';
+      case 0: {
+        const parsed = configBytes ? parseAvcCodecStringFromAnnexB(configBytes) : null;
+        return [parsed, 'avc1.640028', 'avc1.4D4028', 'avc1.42E028'].filter(Boolean);
+      }
+      case 1: return ['hev1.1.6.L120.90', 'hvc1.1.6.L120.90', 'hev1.1.6.L93.B0'];
+      case 2: return ['vp09.00.41.08', 'vp09.00.31.08'];
+      case 3: return ['av01.0.08M.08', 'av01.0.04M.08'];
+      default: return ['avc1.42E028'];
     }
   }
 
@@ -458,7 +501,8 @@
 
   function ensureVideoDecoder(codecWireId, width, height, configBytes) {
     if (!hasWebCodecs) return false;
-    const codecStr = resolveCodecString(codecWireId, configBytes);
+    const candidates = resolveCodecCandidates(codecWireId, configBytes);
+    const codecStr = candidates[0];
     const key = `${codecStr}:${width}x${height}`;
     if (videoDecoder && videoDecoder.state === 'configured' && currentDecoderCodecKey === key) {
       return true;
@@ -485,30 +529,35 @@
         }
       },
       error: (err) => {
+        const msg = err && err.message ? err.message : String(err);
         console.warn('VideoDecoder error, resetting:', err);
-        videoStats.textContent = 'Decoder err: ' + (err && err.message ? err.message : err);
+        logDebug(`VideoDecoder error (${codecStr}): ${msg}`);
+        videoStats.textContent = 'Decoder err: ' + msg;
         resetVideoDecoder();
         sendJson({ type: 'request_keyframe' });
       }
     });
 
-    try {
-      videoDecoder.configure({
-        codec: codecStr,
-        codedWidth: width,
-        codedHeight: height,
-        optimizeForLatency: true
-      });
-      decoderConfigured = true;
-      currentDecoderCodecKey = key;
-      waitingForKeyFrame = true;
-      videoStats.textContent = `Configured ${codecStr} ${width}×${height}`;
-      return true;
-    } catch (err) {
-      console.error('VideoDecoder.configure failed for', codecStr, err);
-      videoStats.textContent = `Unsupported codec: ${codecStr}`;
-      return false;
+    for (const candidate of candidates) {
+      try {
+        videoDecoder.configure({
+          codec: candidate,
+          codedWidth: width,
+          codedHeight: height,
+          optimizeForLatency: true
+        });
+        decoderConfigured = true;
+        currentDecoderCodecKey = `${candidate}:${width}x${height}`;
+        waitingForKeyFrame = true;
+        videoStats.textContent = `Configured ${candidate} ${width}×${height}`;
+        logDebug(`VideoDecoder configured: ${candidate} ${width}×${height}`);
+        return true;
+      } catch (err) {
+        logDebug(`VideoDecoder.configure failed (${candidate}): ${err.message || err}`);
+      }
     }
+    videoStats.textContent = `Unsupported codec: ${codecStr}`;
+    return false;
   }
 
   function handleVideoPacket(buf) {
@@ -758,6 +807,32 @@
       videoStage.requestFullscreen();
     }
   });
+
+  fetchServerDebugBtn.addEventListener('click', async () => {
+    try {
+      const r = await fetch('/api/debug');
+      lastServerDebugText = await r.text();
+      renderDebugConsole();
+    } catch (err) {
+      logDebug('Failed to fetch /api/debug: ' + err);
+    }
+  });
+
+  copyWebDebugBtn.addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText(debugConsole.textContent);
+      copyWebDebugBtn.textContent = 'Copied!';
+      setTimeout(() => { copyWebDebugBtn.textContent = 'Copy All'; }, 1200);
+    } catch (_) {}
+  });
+
+  clearWebDebugBtn.addEventListener('click', () => {
+    webDebugLines.length = 0;
+    lastServerDebugText = '';
+    renderDebugConsole();
+  });
+
+  logDebug(`Page loaded: isSecureContext=${window.isSecureContext}, hasWebCodecs=${hasWebCodecs}`);
 
   // Fetch initial server metadata over HTTP before starting audio
   fetch('/api/info')

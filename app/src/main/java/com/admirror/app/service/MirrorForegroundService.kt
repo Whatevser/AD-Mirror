@@ -16,6 +16,7 @@ import android.os.PowerManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.admirror.app.R
+import com.admirror.app.model.DebugLog
 import com.admirror.app.model.MirrorStateHolder
 import com.admirror.app.model.VideoSettings
 import com.admirror.app.server.MirrorServer
@@ -39,6 +40,7 @@ class MirrorForegroundService : Service() {
         const val ACTION_STOP = "com.admirror.app.action.STOP"
         const val ACTION_TOGGLE_HTTPS = "com.admirror.app.action.TOGGLE_HTTPS"
         const val ACTION_UPDATE_VIDEO = "com.admirror.app.action.UPDATE_VIDEO"
+        const val ACTION_UPDATE_AUDIO_MODE = "com.admirror.app.action.UPDATE_AUDIO_MODE"
         const val ACTION_MEDIA_PROJECTION_GRANT = "com.admirror.app.action.MEDIA_PROJECTION_GRANT"
 
         const val EXTRA_HTTPS_ENABLED = "extra_https_enabled"
@@ -98,6 +100,12 @@ class MirrorForegroundService : Service() {
             }
             ACTION_UPDATE_VIDEO -> {
                 applyVideoConfig(MirrorStateHolder.current().videoSettings)
+                return START_STICKY
+            }
+            ACTION_UPDATE_AUDIO_MODE -> {
+                if ((server?.clientCount() ?: 0) > 0) {
+                    startAudioCapture()
+                }
                 return START_STICKY
             }
             ACTION_MEDIA_PROJECTION_GRANT -> {
@@ -178,6 +186,7 @@ class MirrorForegroundService : Service() {
     private fun handleClientCountChanged(count: Int) {
         val prev = MirrorStateHolder.current().activeClients
         val lanIp = NetworkUtils.getLanIpv4Address()
+        DebugLog.log("Service", "Client count changed: $prev -> $count")
         MirrorStateHolder.update {
             it.copy(
                 activeClients = count,
@@ -314,10 +323,12 @@ class MirrorForegroundService : Service() {
         val readFd = pipe[0]
         val writeFd = pipe[1]
 
+        val audioMode = MirrorStateHolder.current().audioMode
+        DebugLog.log("Audio", "Starting audio capture (mode=${audioMode.name})")
         val started = try {
-            userService.startAudio(writeFd)
+            userService.startAudio(writeFd, audioMode.code)
         } catch (t: Throwable) {
-            Log.e(TAG, "userService.startAudio failed", t)
+            DebugLog.error("Audio", "userService.startAudio threw", t)
             false
         } finally {
             try {
@@ -325,6 +336,7 @@ class MirrorForegroundService : Service() {
             } catch (_: Throwable) {
             }
         }
+        ShizukuBridge.syncRemoteDebugLogs()
 
         if (!started) {
             try {
@@ -332,6 +344,7 @@ class MirrorForegroundService : Service() {
             } catch (_: Throwable) {
             }
             val err = try { userService.lastError } catch (_: Throwable) { "" }
+            DebugLog.error("Audio", "startAudio failed: $err")
             MirrorStateHolder.update {
                 it.copy(
                     audioStreaming = false,
@@ -344,6 +357,7 @@ class MirrorForegroundService : Service() {
         }
 
         val audioDiag = try { userService.lastError } catch (_: Throwable) { "" }
+        DebugLog.log("Audio", "Audio pipe active: $audioDiag")
         audioReadFd = readFd
         audioReading.set(true)
         MirrorStateHolder.update {
@@ -356,21 +370,31 @@ class MirrorForegroundService : Service() {
 
         audioReadThread = Thread({
             val dis = DataInputStream(ParcelFileDescriptor.AutoCloseInputStream(readFd))
-            var pcmBuf = ByteArray(4096)
+            var pcmBuf = ByteArray(8192)
+            var rxPackets = 0L
             try {
                 while (audioReading.get()) {
                     val tsUs = dis.readLong()
                     val len = dis.readInt()
-                    if (len <= 0 || len > 131_072) break
+                    if (len <= 0 || len > 131_072) {
+                        DebugLog.error("Audio", "Invalid audio packet len=$len")
+                        break
+                    }
                     if (pcmBuf.size < len) pcmBuf = ByteArray(len)
                     dis.readFully(pcmBuf, 0, len)
+                    rxPackets++
+                    if (rxPackets <= 3L) {
+                        DebugLog.log("Audio", "Pipe received packet #$rxPackets ($len bytes)")
+                    }
                     server?.broadcastAudio(tsUs, pcmBuf, len)
                 }
             } catch (_: EOFException) {
+                DebugLog.log("Audio", "Audio pipe EOF after $rxPackets packets")
             } catch (t: Throwable) {
-                if (audioReading.get()) Log.w(TAG, "Audio pipe read ended: ${t.message}")
+                if (audioReading.get()) DebugLog.error("Audio", "Audio pipe read ended after $rxPackets packets", t)
             } finally {
                 audioReading.set(false)
+                ShizukuBridge.syncRemoteDebugLogs()
                 MirrorStateHolder.update { it.copy(audioStreaming = false) }
                 server?.broadcastState()
             }
@@ -433,13 +457,15 @@ class MirrorForegroundService : Service() {
                 val readFd = pipe[0]
                 val writeFd = pipe[1]
                 val started = try {
+                    DebugLog.log("Video", "Starting Shizuku video (${settings.codec.id} ${targetW}x${targetH}@${fps}fps ${settings.bitrateMbps}Mbps)")
                     userService.startVideo(writeFd, settings.codec.mimeType, targetW, targetH, bitrateBps, fps)
                 } catch (t: Throwable) {
-                    Log.w(TAG, "Shizuku startVideo threw: ${t.message}")
+                    DebugLog.error("Video", "Shizuku startVideo threw", t)
                     false
                 } finally {
                     try { writeFd.close() } catch (_: Throwable) {}
                 }
+                ShizukuBridge.syncRemoteDebugLogs()
 
                 if (started) {
                     val vidDiag = try { userService.lastError } catch (_: Throwable) { "" }

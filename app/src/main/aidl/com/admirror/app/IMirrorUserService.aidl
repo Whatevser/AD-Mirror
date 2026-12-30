@@ -5,7 +5,7 @@ import android.os.ParcelFileDescriptor;
 interface IMirrorUserService {
     void destroy() = 16777114;
 
-    boolean startAudio(in ParcelFileDescriptor writeFd) = 1;
+    boolean startAudio(in ParcelFileDescriptor writeFd, int audioMode) = 1;
     void stopAudio() = 2;
 
     boolean startVideo(
@@ -25,4 +25,8 @@ interface IMirrorUserService {
     boolean setDozeWhitelist(String packageName, boolean enabled) = 8;
     boolean isDozeWhitelisted(String packageName) = 9;
     String getLastError() = 10;
+
+    String probeDeviceEnvironment() = 11;
+    String getDebugLogs() = 12;
+    void clearDebugLogs() = 13;
 }

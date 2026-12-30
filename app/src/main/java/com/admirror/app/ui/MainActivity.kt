@@ -31,6 +31,8 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import com.admirror.app.R
 import com.admirror.app.databinding.ActivityMainBinding
+import com.admirror.app.model.AudioCaptureMode
+import com.admirror.app.model.DebugLog
 import com.admirror.app.model.MirrorStateHolder
 import com.admirror.app.model.MirrorUiState
 import com.admirror.app.model.ResolutionPreset
@@ -140,6 +142,11 @@ class MainActivity : AppCompatActivity() {
             this,
             android.R.layout.simple_spinner_dropdown_item,
             fpsOptions.map { "$it fps" }
+        )
+        binding.spinnerAudioMode.adapter = ArrayAdapter(
+            this,
+            android.R.layout.simple_spinner_dropdown_item,
+            AudioCaptureMode.entries.map { it.displayName }
         )
     }
 
@@ -253,6 +260,52 @@ class MainActivity : AppCompatActivity() {
             }
             override fun onNothingSelected(parent: AdapterView<*>?) {}
         }
+
+        binding.spinnerAudioMode.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                if (suppressListeners) return
+                val mode = AudioCaptureMode.entries.getOrNull(position) ?: AudioCaptureMode.AUTO
+                MirrorStateHolder.update { it.copy(audioMode = mode) }
+                DebugLog.log("UI", "Audio mode changed to ${mode.name}")
+                if (MirrorStateHolder.current().serverRunning) {
+                    val intent = Intent(this@MainActivity, MirrorForegroundService::class.java).apply {
+                        action = MirrorForegroundService.ACTION_UPDATE_AUDIO_MODE
+                    }
+                    startService(intent)
+                }
+            }
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
+        }
+
+        binding.btnRefreshDebug.setOnClickListener {
+            lifecycleScope.launch(Dispatchers.IO) {
+                ShizukuBridge.syncRemoteDebugLogs()
+            }
+        }
+
+        binding.btnRunProbe.setOnClickListener {
+            lifecycleScope.launch(Dispatchers.IO) {
+                ShizukuBridge.runEnvironmentProbe()
+            }
+        }
+
+        binding.btnCopyDebug.setOnClickListener {
+            lifecycleScope.launch(Dispatchers.IO) {
+                ShizukuBridge.syncRemoteDebugLogs()
+                val report = DebugLog.buildFullReport()
+                runOnUiThread {
+                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    cm.setPrimaryClip(ClipData.newPlainText("AD-Mirror Debug Log", report))
+                    Toast.makeText(this@MainActivity, "Copied debug log (${report.length} chars)", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+
+        binding.btnClearDebug.setOnClickListener {
+            lifecycleScope.launch(Dispatchers.IO) {
+                ShizukuBridge.clearAllDebugLogs()
+            }
+        }
     }
 
     private fun updateVideoSettings(transform: (com.admirror.app.model.VideoSettings) -> com.admirror.app.model.VideoSettings) {
@@ -321,8 +374,15 @@ class MainActivity : AppCompatActivity() {
     private fun observeState() {
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
-                MirrorStateHolder.state.collect { state ->
-                    renderState(state)
+                launch {
+                    MirrorStateHolder.state.collect { state ->
+                        renderState(state)
+                    }
+                }
+                launch {
+                    DebugLog.logText.collect { text ->
+                        binding.txtDebugLog.text = text.ifBlank { "Waiting for Shizuku probe..." }
+                    }
                 }
             }
         }
@@ -418,6 +478,11 @@ class MainActivity : AppCompatActivity() {
             val fpsIdx = fpsOptions.indexOf(vs.fps).coerceAtLeast(0)
             if (binding.spinnerFps.selectedItemPosition != fpsIdx) {
                 binding.spinnerFps.setSelection(fpsIdx, false)
+            }
+
+            val audioIdx = AudioCaptureMode.entries.indexOf(state.audioMode).coerceAtLeast(0)
+            if (binding.spinnerAudioMode.selectedItemPosition != audioIdx) {
+                binding.spinnerAudioMode.setSelection(audioIdx, false)
             }
         } finally {
             suppressListeners = false

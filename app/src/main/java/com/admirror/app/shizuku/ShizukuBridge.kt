@@ -8,6 +8,7 @@ import android.os.IBinder
 import android.util.Log
 import com.admirror.app.BuildConfig
 import com.admirror.app.IMirrorUserService
+import com.admirror.app.model.DebugLog
 import com.admirror.app.model.HardwareCodecDetector
 import com.admirror.app.model.MirrorStateHolder
 import com.admirror.app.model.ShizukuStatus
@@ -67,6 +68,7 @@ object ShizukuBridge {
                 val stub = IMirrorUserService.Stub.asInterface(service)
                 userService = stub
                 Log.i(TAG, "Shizuku UserService connected")
+                DebugLog.log("Shizuku", "UserService connected")
 
                 val codecs = try {
                     stub.supportedVideoCodecs?.map { VideoCodec.fromId(it) }?.ifEmpty { null }
@@ -79,6 +81,11 @@ object ShizukuBridge {
                 } catch (_: Throwable) {
                     false
                 }
+
+                // Automatically probe device/audio/video/codec names on startup via Shizuku
+                Thread({
+                    runEnvironmentProbe()
+                }, "ADMirror-Probe").start()
 
                 MirrorStateHolder.update { state ->
                     val currentCodec = if (codecs.contains(state.videoSettings.codec)) {
@@ -239,10 +246,46 @@ object ShizukuBridge {
             val ok = svc.setDozeWhitelist(packageName, enabled)
             val current = svc.isDozeWhitelisted(packageName)
             MirrorStateHolder.update { it.copy(dozeWhitelisted = current) }
+            syncRemoteDebugLogs()
             ok
         } catch (t: Throwable) {
-            Log.e(TAG, "setDozeWhitelist failed", t)
+            DebugLog.error("Shizuku", "setDozeWhitelist failed", t)
             false
         }
+    }
+
+    fun runEnvironmentProbe(): String {
+        val svc = getService()
+        if (svc == null) {
+            val msg = "Shizuku UserService not bound yet"
+            DebugLog.log("Probe", msg)
+            return msg
+        }
+        return try {
+            val report = svc.probeDeviceEnvironment().orEmpty()
+            DebugLog.setShizukuProbeReport(report)
+            syncRemoteDebugLogs()
+            report
+        } catch (t: Throwable) {
+            DebugLog.error("Probe", "probeDeviceEnvironment failed", t)
+            "Probe error: ${t.message}"
+        }
+    }
+
+    fun syncRemoteDebugLogs() {
+        val svc = getService() ?: return
+        try {
+            val logs = svc.debugLogs.orEmpty()
+            DebugLog.setRemoteUserServiceLogs(logs)
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun clearAllDebugLogs() {
+        try {
+            getService()?.clearDebugLogs()
+        } catch (_: Throwable) {
+        }
+        DebugLog.clear()
     }
 }
