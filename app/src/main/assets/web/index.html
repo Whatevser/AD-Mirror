@@ -401,8 +401,13 @@
   function feedPcmAudio(arrayBuffer, byteOffset, byteLength) {
     if (!playing || !audioCtx) return;
 
-    audioBytesWindow += byteLength;
-    const sampleView = new Int16Array(arrayBuffer, byteOffset, byteLength >> 1);
+    // Copy/slice to aligned offset-0 ArrayBuffer (safe for Int16Array & zero-copy transfer to AudioWorklet)
+    const alignedLen = byteLength & ~1;
+    if (alignedLen < 4) return;
+    const pcmSlice = arrayBuffer.slice(byteOffset, byteOffset + alignedLen);
+
+    audioBytesWindow += alignedLen;
+    const sampleView = new Int16Array(pcmSlice);
     for (let i = 0; i < sampleView.length; i += 16) {
       const a = Math.abs(sampleView[i]);
       if (a > audioPeakWindow) audioPeakWindow = a;
@@ -410,7 +415,7 @@
     const nowMs = performance.now();
     if (nowMs - lastAudioStatTick >= 1000) {
       const kbps = Math.round((audioBytesWindow / 1024) * 1000 / (nowMs - lastAudioStatTick));
-      const sig = audioPeakWindow > 8 ? 'Signal' : 'Silent';
+      const sig = audioPeakWindow > 8 ? `Signal (pk=${audioPeakWindow})` : 'Silent';
       audioRxStatEl.textContent = `${kbps} KB/s (${sig})`;
       audioBytesWindow = 0;
       audioPeakWindow = 0;
@@ -418,15 +423,12 @@
     }
 
     if (useWorklet && workletNode) {
-      // Slice exact PCM payload and transfer zero-copy to AudioWorklet
-      const pcmSlice = arrayBuffer.slice(byteOffset, byteOffset + byteLength);
       workletNode.port.postMessage(pcmSlice, [pcmSlice]);
       return;
     }
 
     // Plain-HTTP fallback: scheduled low-latency AudioBufferSourceNode ring
-    const pcm16 = new Int16Array(arrayBuffer, byteOffset, byteLength >> 1);
-    const frameCount = pcm16.length >> 1;
+    const frameCount = sampleView.length >> 1;
     if (frameCount === 0) return;
 
     const buffer = audioCtx.createBuffer(CHANNELS, frameCount, SAMPLE_RATE);
@@ -434,8 +436,8 @@
     const chR = buffer.getChannelData(1);
     const inv = 1.0 / 32768.0;
     for (let i = 0; i < frameCount; i++) {
-      chL[i] = pcm16[i * 2] * inv;
-      chR[i] = pcm16[i * 2 + 1] * inv;
+      chL[i] = sampleView[i * 2] * inv;
+      chR[i] = sampleView[i * 2 + 1] * inv;
     }
 
     const now = audioCtx.currentTime;
@@ -701,13 +703,17 @@
         return;
       }
 
-      const buf = event.data;
-      if (!(buf instanceof ArrayBuffer) || buf.byteLength < 2) return;
-      const packetType = new Uint8Array(buf, 0, 1)[0];
-      if (packetType === 0x01 && buf.byteLength > 9) {
-        feedPcmAudio(buf, 9, buf.byteLength - 9);
-      } else if (packetType === 0x02 && buf.byteLength > 15) {
-        handleVideoPacket(buf);
+      try {
+        const buf = event.data;
+        if (!(buf instanceof ArrayBuffer) || buf.byteLength < 2) return;
+        const packetType = new Uint8Array(buf, 0, 1)[0];
+        if (packetType === 0x01 && buf.byteLength > 12) {
+          feedPcmAudio(buf, 12, buf.byteLength - 12);
+        } else if (packetType === 0x02 && buf.byteLength > 15) {
+          handleVideoPacket(buf);
+        }
+      } catch (err) {
+        logDebug('ws.onmessage binary error: ' + (err && err.message ? err.message : err));
       }
     };
 

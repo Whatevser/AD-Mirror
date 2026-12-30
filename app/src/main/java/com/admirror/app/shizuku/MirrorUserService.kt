@@ -259,7 +259,11 @@ class MirrorUserService : IMirrorUserService.Stub {
         sb.appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL} (brand=${Build.BRAND}, device=${Build.DEVICE}, product=${Build.PRODUCT})")
         sb.appendLine("Android: ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}), build=${Build.DISPLAY}")
         sb.appendLine("Fingerprint: ${Build.FINGERPRINT}")
-        val selinux = try { File("/proc/self/attr/current").readText().trim() } catch (_: Throwable) { "unknown" }
+        val selinux = try {
+            File("/proc/self/attr/current").readText().replace("\u0000", "").trim()
+        } catch (_: Throwable) {
+            "unknown"
+        }
         sb.appendLine("Process: uid=${Process.myUid()} pid=${Process.myPid()} selinux=$selinux")
 
         // Permissions check

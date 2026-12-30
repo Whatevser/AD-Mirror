@@ -85,7 +85,7 @@ object DebugLog {
             } else {
                 for (line in lines) appendLine(line)
             }
-        }
+        }.replace("\u0000", "")
     }
 
     private fun publish() {

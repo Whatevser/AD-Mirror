@@ -328,11 +328,12 @@ class MirrorServer(
 
     fun broadcastAudio(timestampUs: Long, pcmData: ByteArray, length: Int) {
         if (clients.isEmpty()) return
-        val frame = ByteArray(9 + length)
+        // 12-byte 4-byte-aligned header: [type:1][pad:3][timestampUs:8][pcmData...]
+        val frame = ByteArray(12 + length)
         frame[0] = PACKET_TYPE_AUDIO
-        val bb = ByteBuffer.wrap(frame, 1, 8).order(ByteOrder.BIG_ENDIAN)
+        val bb = ByteBuffer.wrap(frame, 4, 8).order(ByteOrder.BIG_ENDIAN)
         bb.putLong(timestampUs)
-        System.arraycopy(pcmData, 0, frame, 9, length)
+        System.arraycopy(pcmData, 0, frame, 12, length)
 
         for (c in clients) {
             c.enqueueBinary(frame, isAudio = true, isCritical = false)
