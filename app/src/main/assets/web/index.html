@@ -29,18 +29,19 @@
     align-items: center;
     padding: 18px 16px 36px;
   }
-  .container { width: 100%; max-width: 920px; display: flex; flex-direction: column; gap: 14px; }
+  .container { width: 100%; max-width: 1040px; display: flex; flex-direction: column; gap: 14px; }
   header {
     display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px;
     padding-bottom: 8px; border-bottom: 1px solid var(--border);
   }
-  .brand { display: flex; align-items: center; gap: 10px; }
+  .brand { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
   .brand h1 { font-size: 1.25rem; font-weight: 700; letter-spacing: -0.02em; }
   .badge {
     font-size: 0.74rem; font-weight: 600; padding: 4px 10px; border-radius: 999px;
     background: var(--surface); color: var(--muted); border: 1px solid var(--border);
     display: inline-flex; align-items: center; gap: 6px;
   }
+  .badge.ok { border-color: rgba(46,204,113,0.45); color: #bdf5d2; }
   .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
   .dot.ok { background: var(--green); box-shadow: 0 0 8px rgba(46,204,113,0.6); }
   .dot.warn { background: var(--amber); }
@@ -69,6 +70,12 @@
 
   .volume-wrap { display: flex; align-items: center; gap: 8px; flex: 1; min-width: 170px; max-width: 280px; }
   input[type="range"] { flex: 1; accent-color: var(--accent); cursor: pointer; }
+  input[type="text"] {
+    background: var(--surface); color: var(--text); border: 1px solid var(--border);
+    border-radius: 8px; padding: 8px 10px; font-size: 0.86rem; outline: none; width: 100%;
+  }
+  input[type="text"]:focus { border-color: var(--accent); }
+
   .stats { display: flex; gap: 14px; flex-wrap: wrap; font-size: 0.8rem; color: var(--muted); }
   .stats strong { color: var(--text); font-weight: 600; }
 
@@ -86,7 +93,7 @@
     min-height: 260px; user-select: none; -webkit-user-select: none;
   }
   #videoCanvas {
-    max-width: 100%; max-height: 76vh; width: auto; height: auto; display: block;
+    max-width: 100%; max-height: 78vh; width: auto; height: auto; display: block;
     touch-action: none; outline: none;
   }
   #videoCanvas.interactive { cursor: pointer; }
@@ -100,6 +107,22 @@
   }
   .pill-dark strong { color: var(--text); }
 
+  .app-launcher-panel {
+    display: none; flex-direction: column; gap: 8px;
+    background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 12px;
+  }
+  .app-launcher-panel.open { display: flex; }
+  .app-list {
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
+    gap: 6px; max-height: 220px; overflow-y: auto;
+  }
+  .app-item {
+    text-align: left; background: var(--card); color: var(--text); border: 1px solid var(--border);
+    border-radius: 8px; padding: 8px 10px; font-size: 0.8rem; cursor: pointer;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .app-item:hover { border-color: var(--accent); background: #22293b; }
+
   details summary {
     list-style: none; cursor: pointer; display: flex; align-items: center; justify-content: space-between;
     font-weight: 600; font-size: 0.9rem; color: var(--muted); user-select: none;
@@ -109,8 +132,8 @@
   details[open] .chev { transform: rotate(180deg); }
   pre#debugConsole {
     background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 12px;
-    font-size: 0.75rem; line-height: 1.45; color: var(--text); max-height: 300px; overflow: auto;
-    white-space: pre-wrap; word-break: break-word;
+    font-size: 0.75rem; line-height: 1.45; color: var(--text); max-height: 340px; overflow: auto;
+    white-space: pre-wrap; word-break: break-word; user-select: text;
   }
 </style>
 </head>
@@ -120,6 +143,7 @@
     <div class="brand">
       <h1>AD-Mirror</h1>
       <span class="badge"><span id="connDot" class="dot"></span><span id="connText">Disconnected</span></span>
+      <span id="gamepadBadge" class="badge" style="display:none;">🎮 No Gamepad</span>
     </div>
     <div class="stats">
       <span>Engine: <strong id="audioEngine">—</strong></span>
@@ -160,6 +184,7 @@
     <div class="video-toolbar">
       <div class="controls-group">
         <button id="controlToggleBtn" class="btn chip active sm" title="Enable/disable mouse tap, drag, scroll & keyboard">Control: ON</button>
+        <button id="appsToggleBtn" class="btn secondary sm" title="Launch an app on this display">Apps</button>
         <button id="navBackBtn" class="btn secondary sm" title="Android Back (or right-click canvas)">◀ Back</button>
         <button id="navHomeBtn" class="btn secondary sm" title="Android Home (or middle-click canvas)">● Home</button>
         <button id="navRecentsBtn" class="btn secondary sm" title="Android Recents">▢ Recents</button>
@@ -169,6 +194,14 @@
         <span id="videoStats" class="pill-dark">Waiting for video…</span>
         <button id="fullscreenBtn" class="btn secondary sm">Fullscreen</button>
       </div>
+    </div>
+
+    <!-- Quick App Launcher for Virtual Display / Main Screen -->
+    <div id="appLauncherPanel" class="app-launcher-panel">
+      <div class="row">
+        <input id="appSearchInput" type="text" placeholder="Search apps & games to launch on this display…">
+      </div>
+      <div id="appList" class="app-list"></div>
     </div>
   </section>
 
@@ -184,6 +217,7 @@
           <button id="fetchServerDebugBtn" class="btn secondary sm">Fetch Phone Debug Log</button>
           <button id="copyWebDebugBtn" class="btn secondary sm">Copy All</button>
           <button id="clearWebDebugBtn" class="btn secondary sm">Clear</button>
+          <span id="debugCopyStatus" style="font-size:0.78rem;color:var(--muted);"></span>
         </div>
         <pre id="debugConsole"></pre>
       </div>
@@ -205,6 +239,7 @@
   const volLabel = document.getElementById('volLabel');
   const connDot = document.getElementById('connDot');
   const connText = document.getElementById('connText');
+  const gamepadBadge = document.getElementById('gamepadBadge');
   const audioEngineEl = document.getElementById('audioEngine');
   const rttValEl = document.getElementById('rttVal');
   const bufValEl = document.getElementById('bufVal');
@@ -215,21 +250,26 @@
   const webcodecsNotice = document.getElementById('webcodecsNotice');
 
   const videoCard = document.getElementById('videoCard');
-  const videoStage = document.getElementById('videoStage');
   const videoCanvas = document.getElementById('videoCanvas');
   const videoCtx = videoCanvas.getContext('2d');
   const videoStats = document.getElementById('videoStats');
   const controlToggleBtn = document.getElementById('controlToggleBtn');
+  const appsToggleBtn = document.getElementById('appsToggleBtn');
+  const appLauncherPanel = document.getElementById('appLauncherPanel');
+  const appSearchInput = document.getElementById('appSearchInput');
+  const appListEl = document.getElementById('appList');
   const navBackBtn = document.getElementById('navBackBtn');
   const navHomeBtn = document.getElementById('navHomeBtn');
   const navRecentsBtn = document.getElementById('navRecentsBtn');
   const navWakeBtn = document.getElementById('navWakeBtn');
   const fullscreenBtn = document.getElementById('fullscreenBtn');
 
+  const debugDetails = document.getElementById('debugDetails');
   const debugConsole = document.getElementById('debugConsole');
   const fetchServerDebugBtn = document.getElementById('fetchServerDebugBtn');
   const copyWebDebugBtn = document.getElementById('copyWebDebugBtn');
   const clearWebDebugBtn = document.getElementById('clearWebDebugBtn');
+  const debugCopyStatus = document.getElementById('debugCopyStatus');
 
   // Debug logger
   const webDebugLines = [];
@@ -237,13 +277,53 @@
   function logDebug(msg) {
     const ts = new Date().toISOString().substring(11, 23);
     webDebugLines.push(`[${ts}] [Web] ${msg}`);
-    if (webDebugLines.length > 150) webDebugLines.shift();
+    if (webDebugLines.length > 180) webDebugLines.shift();
     renderDebugConsole();
   }
-  function renderDebugConsole() {
+  function buildFullDebugText() {
     let text = '=== BROWSER CLIENT LOGS ===\n' + (webDebugLines.join('\n') || '(none)');
     if (lastServerDebugText) text += '\n\n' + lastServerDebugText;
-    debugConsole.textContent = text;
+    return text.replace(/\u0000/g, '');
+  }
+  function renderDebugConsole() {
+    debugConsole.textContent = buildFullDebugText();
+  }
+
+  async function fetchPhoneDebugLog() {
+    const resp = await fetch('/api/debug', { cache: 'no-store' });
+    if (!resp.ok) throw new Error('HTTP ' + resp.status);
+    lastServerDebugText = (await resp.text()).replace(/\u0000/g, '').trim();
+    renderDebugConsole();
+    return buildFullDebugText();
+  }
+
+  // Rock-solid copy helper that works on both HTTPS (Clipboard API) and plain HTTP (textarea fallback)
+  async function copyTextReliably(text) {
+    if (navigator.clipboard && window.isSecureContext) {
+      try {
+        await navigator.clipboard.writeText(text);
+        return true;
+      } catch (_) {
+        // Fall through to execCommand fallback (e.g. if async fetch expired user activation)
+      }
+    }
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.top = '-9999px';
+      ta.style.left = '-9999px';
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      ta.setSelectionRange(0, text.length);
+      const ok = document.execCommand('copy');
+      document.body.removeChild(ta);
+      return ok;
+    } catch (_) {
+      return false;
+    }
   }
 
   // Capabilities
@@ -258,10 +338,12 @@
   let pendingStreamChoice = false;
   let muted = false;
   let phoneControlAllowed = true;
+  let phoneGamepadAllowed = true;
   let localControlEnabled = true;
   let targetBufferMs = 35;
   let pingTimer = null;
   let serverInfo = { httpsEnabled: false, httpsPort: 8443 };
+  let installedApps = [];
 
   // Audio playback state
   let audioCtx = null;
@@ -385,7 +467,6 @@
               format: 'f32-planar'
             });
           }
-          // Track peak signal
           for (let i = 0; i < frames; i += 8) {
             const a = Math.round(Math.abs(planar[i]) * 32767);
             if (a > audioPeakWindow) audioPeakWindow = a;
@@ -460,7 +541,7 @@
   function handleAudioPacket(buf) {
     if (!connected || !audioEnabled || !audioCtx || buf.byteLength <= 16) return;
     const view = new DataView(buf);
-    const fmtCode = view.getUint8(1); // 0=PCM16, 1=PCMF32, 2=Opus
+    const fmtCode = view.getUint8(1);
     const ch = view.getUint8(2) || 2;
     const sr = view.getUint32(4, false) || SAMPLE_RATE;
     const tsHi = view.getUint32(8, false);
@@ -472,7 +553,7 @@
     const nowMs = performance.now();
     if (nowMs - lastAudioStatTick >= 1000) {
       const kbps = Math.round((audioBytesWindow / 1024) * 1000 / (nowMs - lastAudioStatTick));
-      const sig = audioPeakWindow > 8 ? `Signal` : 'Silent';
+      const sig = audioPeakWindow > 8 ? 'Signal' : 'Silent';
       audioRxStatEl.textContent = `${kbps} KB/s (${sig})`;
       audioBytesWindow = 0;
       audioPeakWindow = 0;
@@ -536,7 +617,7 @@
     }
   }
 
-  // ==================== WEBCODECS VIDEO DECODER ====================
+  // ==================== WEBCODECS VIDEO DECODER (90/120 FPS CAPABLE) ====================
 
   function parseAvcCodecStringFromAnnexB(bytes) {
     for (let i = 0; i < bytes.length - 6; i++) {
@@ -560,11 +641,11 @@
     switch (codecWireId) {
       case 0: {
         const parsed = configBytes ? parseAvcCodecStringFromAnnexB(configBytes) : null;
-        return [parsed, 'avc1.640028', 'avc1.4D4028', 'avc1.42E028'].filter(Boolean);
+        return [parsed, 'avc1.640034', 'avc1.640028', 'avc1.4D4028', 'avc1.42E028'].filter(Boolean);
       }
-      case 1: return ['hev1.1.6.L120.90', 'hvc1.1.6.L120.90', 'hev1.1.6.L93.B0'];
-      case 2: return ['vp09.00.41.08', 'vp09.00.31.08'];
-      case 3: return ['av01.0.08M.08', 'av01.0.04M.08'];
+      case 1: return ['hev1.1.6.L150.90', 'hev1.1.6.L120.90', 'hvc1.1.6.L120.90'];
+      case 2: return ['vp09.00.51.08', 'vp09.00.41.08'];
+      case 3: return ['av01.0.12M.08', 'av01.0.08M.08'];
       default: return ['avc1.42E028'];
     }
   }
@@ -624,6 +705,7 @@
           codec: candidate,
           codedWidth: width,
           codedHeight: height,
+          hardwareAcceleration: 'prefer-hardware',
           optimizeForLatency: true
         });
         decoderConfigured = true;
@@ -680,20 +762,20 @@
     }
 
     try {
-      if (videoDecoder.decodeQueueSize > 4 && !isKey) return;
+      if (videoDecoder.decodeQueueSize > 6 && !isKey) return;
       videoDecoder.decode(new EncodedVideoChunk({
         type: isKey ? 'key' : 'delta',
         timestamp: ptsUs,
         data: chunkData
       }));
       if (isKey) waitingForKeyFrame = false;
-    } catch (err) {
+    } catch (_) {
       waitingForKeyFrame = true;
       sendJson({ type: 'request_keyframe' });
     }
   }
 
-  // ==================== INTERACTIVE VIDEO INPUT (TOUCH / DRAG / SCROLL / KEYS) ====================
+  // ==================== INTERACTIVE TOUCH / SCROLL / KEYBOARD ====================
 
   let pointerActive = false;
   let activePointerId = -1;
@@ -706,22 +788,21 @@
   function canvasNormCoords(ev) {
     const rect = videoCanvas.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return null;
-    const nx = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
-    const ny = Math.max(0, Math.min(1, (ev.clientY - rect.top) / rect.height));
-    return { x: nx, y: ny };
+    return {
+      x: Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width)),
+      y: Math.max(0, Math.min(1, (ev.clientY - rect.top) / rect.height))
+    };
   }
 
   videoCanvas.addEventListener('pointerdown', (ev) => {
     if (!canSendControl()) return;
     videoCanvas.focus();
     if (ev.button === 2) {
-      // Right-click = Back
       ev.preventDefault();
       sendJson({ type: 'key', code: 4, meta: 0 });
       return;
     }
     if (ev.button === 1) {
-      // Middle-click = Home
       ev.preventDefault();
       sendJson({ type: 'key', code: 3, meta: 0 });
       return;
@@ -739,7 +820,7 @@
   videoCanvas.addEventListener('pointermove', (ev) => {
     if (!pointerActive || ev.pointerId !== activePointerId || !canSendControl()) return;
     const now = performance.now();
-    if (now - lastMoveSentMs < 11) return; // ~90 Hz cap
+    if (now - lastMoveSentMs < 8) return; // up to 120 Hz drag
     lastMoveSentMs = now;
     const pt = canvasNormCoords(ev);
     if (!pt) return;
@@ -768,26 +849,15 @@
     ev.preventDefault();
     const pt = canvasNormCoords(ev);
     if (!pt) return;
-    // Normalize wheel delta to Android AXIS_VSCROLL / AXIS_HSCROLL units
     const vScroll = Math.max(-5, Math.min(5, -ev.deltaY / 60));
     const hScroll = Math.max(-5, Math.min(5, -ev.deltaX / 60));
     sendJson({ type: 'scroll', x: pt.x, y: pt.y, dx: hScroll, dy: vScroll });
   }, { passive: false });
 
   const SPECIAL_KEY_MAP = {
-    Backspace: 67,
-    Enter: 66,
-    Tab: 61,
-    Escape: 111,
-    ArrowUp: 19,
-    ArrowDown: 20,
-    ArrowLeft: 21,
-    ArrowRight: 22,
-    Delete: 112,
-    Home: 122,
-    End: 123,
-    PageUp: 92,
-    PageDown: 93
+    Backspace: 67, Enter: 66, Tab: 61, Escape: 111,
+    ArrowUp: 19, ArrowDown: 20, ArrowLeft: 21, ArrowRight: 22,
+    Delete: 112, Home: 122, End: 123, PageUp: 92, PageDown: 93
   };
 
   videoCanvas.addEventListener('keydown', (ev) => {
@@ -802,6 +872,137 @@
       sendJson({ type: 'text', t: ev.key });
     }
   });
+
+  // ==================== HTML5 GAMEPAD API -> UHID / INPUT EVENT ====================
+
+  let gamepadRafId = 0;
+  let lastGamepadSig = '';
+  let activeGamepadConnected = false;
+
+  function applyDeadzone(v) {
+    return Math.abs(v) < 0.04 ? 0 : Math.round(v * 1000) / 1000;
+  }
+
+  function pollGamepadLoop() {
+    const pads = navigator.getGamepads ? navigator.getGamepads() : [];
+    let gp = null;
+    for (let i = 0; i < pads.length; i++) {
+      if (pads[i] && pads[i].connected) { gp = pads[i]; break; }
+    }
+
+    if (gp) {
+      if (!activeGamepadConnected) {
+        activeGamepadConnected = true;
+        gamepadBadge.style.display = 'inline-flex';
+        gamepadBadge.classList.add('ok');
+        gamepadBadge.textContent = '🎮 ' + gp.id.substring(0, 26);
+        logDebug('Gamepad connected: ' + gp.id);
+      }
+
+      if (connected && phoneGamepadAllowed) {
+        const lx = applyDeadzone(gp.axes[0] || 0);
+        const ly = applyDeadzone(gp.axes[1] || 0);
+        const rx = applyDeadzone(gp.axes[2] || 0);
+        const ry = applyDeadzone(gp.axes[3] || 0);
+        const b = gp.buttons || [];
+        const l2 = b[6] ? Math.round((b[6].value || 0) * 1000) / 1000 : 0;
+        const r2 = b[7] ? Math.round((b[7].value || 0) * 1000) / 1000 : 0;
+
+        let mask = 0;
+        if (b[0]?.pressed) mask |= 0x0001; // A / South
+        if (b[1]?.pressed) mask |= 0x0002; // B / East
+        if (b[2]?.pressed) mask |= 0x0008; // X / West
+        if (b[3]?.pressed) mask |= 0x0010; // Y / North
+        if (b[4]?.pressed) mask |= 0x0040; // L1
+        if (b[5]?.pressed) mask |= 0x0080; // R1
+        if (b[8]?.pressed) mask |= 0x0400; // Back / Select
+        if (b[9]?.pressed) mask |= 0x0800; // Start
+        if (b[16]?.pressed) mask |= 0x1000; // Guide
+        if (b[10]?.pressed) mask |= 0x2000; // L3
+        if (b[11]?.pressed) mask |= 0x4000; // R3
+
+        const up = !!b[12]?.pressed;
+        const dn = !!b[13]?.pressed;
+        const lt = !!b[14]?.pressed;
+        const rt = !!b[15]?.pressed;
+        let hat = 0;
+        if (up && rt) hat = 2;
+        else if (dn && rt) hat = 4;
+        else if (dn && lt) hat = 6;
+        else if (up && lt) hat = 8;
+        else if (up) hat = 1;
+        else if (rt) hat = 3;
+        else if (dn) hat = 5;
+        else if (lt) hat = 7;
+
+        const sig = `${lx},${ly},${rx},${ry},${l2},${r2},${mask},${hat}`;
+        if (sig !== lastGamepadSig) {
+          lastGamepadSig = sig;
+          sendJson({ type: 'gamepad', lx, ly, rx, ry, l2, r2, b: mask, h: hat });
+        }
+      }
+    } else if (activeGamepadConnected) {
+      activeGamepadConnected = false;
+      lastGamepadSig = '';
+      gamepadBadge.style.display = 'none';
+      gamepadBadge.classList.remove('ok');
+      logDebug('Gamepad disconnected');
+      if (connected) sendJson({ type: 'gamepad_disconnect' });
+    }
+
+    gamepadRafId = requestAnimationFrame(pollGamepadLoop);
+  }
+
+  window.addEventListener('gamepadconnected', (e) => {
+    logDebug('Browser gamepadconnected: ' + e.gamepad.id);
+    if (!gamepadRafId) gamepadRafId = requestAnimationFrame(pollGamepadLoop);
+  });
+  window.addEventListener('gamepaddisconnected', () => {
+    if (connected) sendJson({ type: 'gamepad_disconnect' });
+  });
+  gamepadRafId = requestAnimationFrame(pollGamepadLoop);
+
+  // ==================== APP LAUNCHER PANEL ====================
+
+  function renderAppList(filterText) {
+    const q = (filterText || '').trim().toLowerCase();
+    const list = q ? installedApps.filter(a => a.label.toLowerCase().includes(q) || a.component.toLowerCase().includes(q)) : installedApps;
+    appListEl.innerHTML = '';
+    if (list.length === 0) {
+      appListEl.innerHTML = '<div style="color:var(--muted);font-size:0.8rem;padding:6px;">No matching apps found.</div>';
+      return;
+    }
+    for (const app of list) {
+      const btn = document.createElement('button');
+      btn.className = 'app-item';
+      btn.textContent = app.label;
+      btn.title = app.component;
+      btn.addEventListener('click', () => {
+        sendJson({ type: 'launch_app', component: app.component });
+        logDebug(`Launching app: ${app.label} (${app.component})`);
+        appLauncherPanel.classList.remove('open');
+      });
+      appListEl.appendChild(btn);
+    }
+  }
+
+  appsToggleBtn.addEventListener('click', async () => {
+    const opening = !appLauncherPanel.classList.contains('open');
+    appLauncherPanel.classList.toggle('open', opening);
+    if (opening && installedApps.length === 0) {
+      appListEl.innerHTML = '<div style="color:var(--muted);font-size:0.8rem;padding:6px;">Loading apps from phone…</div>';
+      try {
+        const r = await fetch('/api/apps', { cache: 'no-store' });
+        installedApps = await r.json();
+        renderAppList(appSearchInput.value);
+      } catch (err) {
+        appListEl.innerHTML = '<div style="color:var(--red);font-size:0.8rem;padding:6px;">Failed to load apps.</div>';
+        logDebug('Failed to fetch /api/apps: ' + err);
+      }
+    }
+  });
+
+  appSearchInput.addEventListener('input', () => renderAppList(appSearchInput.value));
 
   // ==================== WEBSOCKET & STATE SYNC ====================
 
@@ -829,7 +1030,8 @@
     if (msg.video) {
       videoEnabled = !!msg.video.enabled;
       const dim = msg.video.streaming ? `${msg.video.width}×${msg.video.height}` : msg.video.resolution;
-      videoCfgLabel.textContent = `${msg.video.codec} · ${dim} · ${msg.video.bitrateMbps}M/${msg.video.fps}fps`;
+      const modeTag = msg.video.displayMode === 'custom_virtual' ? `VD #${msg.video.displayId || '?'} · ` : '';
+      videoCfgLabel.textContent = `${modeTag}${msg.video.codec} · ${dim} · ${msg.video.bitrateMbps}M/${msg.video.fps}fps`;
       if (connected && videoEnabled && hasWebCodecsVideo) {
         videoCard.classList.add('active');
       } else {
@@ -839,6 +1041,7 @@
     }
     if (msg.control) {
       phoneControlAllowed = !!msg.control.enabled;
+      phoneGamepadAllowed = msg.control.gamepadEnabled !== false;
     }
     updateChips();
   }
@@ -863,6 +1066,7 @@
         pendingStreamChoice = false;
         sendJson({ type: 'stream_toggle', audio: audioEnabled, video: videoEnabled });
       }
+      lastGamepadSig = '';
       clearInterval(pingTimer);
       pingTimer = setInterval(() => sendJson({ type: 'ping', t: Date.now() }), 2000);
       sendJson({ type: 'ping', t: Date.now() });
@@ -913,6 +1117,7 @@
   function disconnectWs() {
     clearInterval(pingTimer);
     if (ws) {
+      if (activeGamepadConnected) sendJson({ type: 'gamepad_disconnect' });
       const old = ws;
       ws = null;
       try { old.close(); } catch (_) {}
@@ -988,28 +1193,52 @@
     else if (videoCard.requestFullscreen) videoCard.requestFullscreen();
   });
 
+  // Debug console buttons — guaranteed fetch + dual-path Copy All
+  debugDetails.addEventListener('toggle', () => {
+    if (debugDetails.open) {
+      fetchPhoneDebugLog().catch((err) => logDebug('Auto-fetch /api/debug failed: ' + err));
+    }
+  });
+
   fetchServerDebugBtn.addEventListener('click', async () => {
+    debugCopyStatus.textContent = 'Fetching…';
     try {
-      const r = await fetch('/api/debug');
-      lastServerDebugText = await r.text();
-      renderDebugConsole();
+      const full = await fetchPhoneDebugLog();
+      debugCopyStatus.textContent = `Fetched (${full.length} chars)`;
     } catch (err) {
+      debugCopyStatus.textContent = 'Fetch failed: ' + err.message;
       logDebug('Failed to fetch /api/debug: ' + err);
     }
   });
 
   copyWebDebugBtn.addEventListener('click', async () => {
+    debugCopyStatus.textContent = 'Fetching & copying…';
     try {
-      await navigator.clipboard.writeText(debugConsole.textContent);
+      await fetchPhoneDebugLog();
+    } catch (_) {
+      // Still copy whatever we have locally if fetch fails
+    }
+    const fullText = buildFullDebugText();
+    const ok = await copyTextReliably(fullText);
+    if (ok) {
       copyWebDebugBtn.textContent = 'Copied!';
-      setTimeout(() => { copyWebDebugBtn.textContent = 'Copy All'; }, 1200);
-    } catch (_) {}
+      debugCopyStatus.textContent = `Copied all (${fullText.length} chars)`;
+      setTimeout(() => { copyWebDebugBtn.textContent = 'Copy All'; }, 1500);
+    } else {
+      debugCopyStatus.textContent = 'Clipboard blocked — text selected below';
+      const range = document.createRange();
+      range.selectNodeContents(debugConsole);
+      const sel = window.getSelection();
+      sel.removeAllRanges();
+      sel.addRange(range);
+    }
   });
 
   clearWebDebugBtn.addEventListener('click', () => {
     webDebugLines.length = 0;
     lastServerDebugText = '';
     renderDebugConsole();
+    debugCopyStatus.textContent = 'Cleared';
   });
 
   logDebug(`Page loaded: isSecureContext=${window.isSecureContext}, videoWebCodecs=${hasWebCodecsVideo}, opusWebCodecs=${hasWebCodecsAudio}`);

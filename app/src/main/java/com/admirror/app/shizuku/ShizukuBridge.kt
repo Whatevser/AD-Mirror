@@ -10,6 +10,7 @@ import com.admirror.app.BuildConfig
 import com.admirror.app.IMirrorUserService
 import com.admirror.app.model.DebugLog
 import com.admirror.app.model.HardwareCodecDetector
+import com.admirror.app.model.LaunchableApp
 import com.admirror.app.model.MirrorStateHolder
 import com.admirror.app.model.ShizukuStatus
 import com.admirror.app.model.VideoCodec
@@ -82,9 +83,10 @@ object ShizukuBridge {
                     false
                 }
 
-                // Automatically probe device/audio/video/codec names on startup via Shizuku
+                // Automatically probe device/audio/video/codec names & load launchable apps on startup via Shizuku
                 Thread({
                     runEnvironmentProbe()
+                    refreshLaunchableApps()
                 }, "ADMirror-Probe").start()
 
                 MirrorStateHolder.update { state ->
@@ -287,5 +289,35 @@ object ShizukuBridge {
         } catch (_: Throwable) {
         }
         DebugLog.clear()
+    }
+
+    fun refreshLaunchableApps(): List<LaunchableApp> {
+        val svc = getService() ?: return emptyList()
+        return try {
+            val raw = svc.listLaunchableApps().orEmpty()
+            val parsed = raw.mapNotNull { entry ->
+                val idx = entry.indexOf('|')
+                if (idx <= 0) null
+                else LaunchableApp(entry.substring(0, idx), entry.substring(idx + 1))
+            }
+            MirrorStateHolder.update { it.copy(launchableApps = parsed) }
+            DebugLog.log("Apps", "Loaded ${parsed.size} launchable apps")
+            parsed
+        } catch (t: Throwable) {
+            DebugLog.error("Apps", "listLaunchableApps failed", t)
+            emptyList()
+        }
+    }
+
+    fun launchApp(componentName: String, displayId: Int = -1): Boolean {
+        val svc = getService() ?: return false
+        return try {
+            val ok = svc.launchAppOnDisplay(componentName, displayId)
+            syncRemoteDebugLogs()
+            ok
+        } catch (t: Throwable) {
+            DebugLog.error("Apps", "launchApp failed", t)
+            false
+        }
     }
 }

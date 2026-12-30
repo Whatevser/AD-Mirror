@@ -6,6 +6,7 @@ import android.app.Instrumentation
 import android.content.AttributionSource
 import android.content.Context
 import android.content.ContextWrapper
+import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.graphics.Rect
@@ -23,6 +24,7 @@ import android.media.MediaFormat
 import android.media.MediaRecorder
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
 import android.os.IBinder
 import android.os.ParcelFileDescriptor
 import android.os.PowerManager
@@ -59,7 +61,6 @@ class MirrorUserService : IMirrorUserService.Stub {
         private const val CAPTURE_SAMPLE_RATE = 48_000
         private const val CAPTURE_CHANNELS = 2
         private const val BYTES_PER_PCM16_SAMPLE = 2
-        // 1024 frames = 4096 bytes (~21.3ms) for PCM16; 960 frames = 3840 bytes (exact 20ms) for Opus
         private const val PCM16_READ_BYTES = 1024 * CAPTURE_CHANNELS * BYTES_PER_PCM16_SAMPLE
         private const val OPUS_FRAME_BYTES = 960 * CAPTURE_CHANNELS * BYTES_PER_PCM16_SAMPLE
         private const val PCMF32_READ_BYTES = 1024 * CAPTURE_CHANNELS * 4
@@ -77,6 +78,18 @@ class MirrorUserService : IMirrorUserService.Stub {
         const val VIDEO_FLAG_CONFIG: Byte = 0x02
 
         private const val INJECT_INPUT_EVENT_MODE_ASYNC = 0
+
+        // Internal DisplayManager flags (exact scrcpy NewDisplayCapture values)
+        private const val VD_FLAG_SUPPORTS_TOUCH = 1 shl 6
+        private const val VD_FLAG_ROTATES_WITH_CONTENT = 1 shl 7
+        private const val VD_FLAG_DESTROY_CONTENT_ON_REMOVAL = 1 shl 8
+        private const val VD_FLAG_SHOULD_SHOW_SYSTEM_DECORATIONS = 1 shl 9
+        private const val VD_FLAG_TRUSTED = 1 shl 10
+        private const val VD_FLAG_OWN_DISPLAY_GROUP = 1 shl 11
+        private const val VD_FLAG_ALWAYS_UNLOCKED = 1 shl 12
+        private const val VD_FLAG_TOUCH_FEEDBACK_DISABLED = 1 shl 13
+        private const val VD_FLAG_OWN_FOCUS = 1 shl 14
+        private const val VD_FLAG_DEVICE_DISPLAY_GROUP = 1 shl 15
     }
 
     private val baseContext: Context?
@@ -90,7 +103,7 @@ class MirrorUserService : IMirrorUserService.Stub {
     @Volatile
     private var lastError: String = ""
 
-    private val debugBuffer = ArrayDeque<String>(220)
+    private val debugBuffer = ArrayDeque<String>(240)
 
     // Audio state
     private val audioRunning = AtomicBoolean(false)
@@ -103,7 +116,7 @@ class MirrorUserService : IMirrorUserService.Stub {
     @Volatile
     private var audioFd: ParcelFileDescriptor? = null
 
-    // Video state
+    // Video & Display state
     private val videoRunning = AtomicBoolean(false)
     @Volatile
     private var videoThread: Thread? = null
@@ -117,8 +130,18 @@ class MirrorUserService : IMirrorUserService.Stub {
     private var surfaceControlDisplayToken: IBinder? = null
     @Volatile
     private var videoFd: ParcelFileDescriptor? = null
+    @Volatile
+    private var activeVideoDisplayId: Int = Display.DEFAULT_DISPLAY
+    @Volatile
+    private var activeVideoDisplayUniqueId: String? = null
+    @Volatile
+    private var isCustomVirtualDisplay: Boolean = false
+    @Volatile
+    private var customDisplayWidth: Int = 0
+    @Volatile
+    private var customDisplayHeight: Int = 0
 
-    // Input injection state
+    // Input & Gamepad state
     @Volatile
     private var inputManagerObj: Any? = null
     @Volatile
@@ -128,6 +151,9 @@ class MirrorUserService : IMirrorUserService.Stub {
     private val keyCharMap: KeyCharacterMap by lazy {
         KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD)
     }
+    private val uhidGamepad = UhidGamepad { msg -> dlog(msg) }
+    @Volatile
+    private var lastFallbackButtonsMask: Int = 0
 
     @Keep
     constructor() {
@@ -145,7 +171,7 @@ class MirrorUserService : IMirrorUserService.Stub {
     private fun dlog(msg: String) {
         Log.i(TAG, msg)
         val ts = SimpleDateFormat("HH:mm:ss.SSS", Locale.US).format(Date())
-        if (debugBuffer.size >= 220) debugBuffer.removeFirst()
+        if (debugBuffer.size >= 240) debugBuffer.removeFirst()
         debugBuffer.addLast("[$ts] [UserSvc] $msg")
     }
 
@@ -159,12 +185,15 @@ class MirrorUserService : IMirrorUserService.Stub {
 
     override fun destroy() {
         dlog("destroy() called")
+        uhidGamepad.close()
         stopVideo()
         stopAudio()
         exitProcess(0)
     }
 
     override fun getLastError(): String = lastError
+
+    override fun getActiveVideoDisplayId(): Int = activeVideoDisplayId
 
     @SuppressLint("PrivateApi")
     private fun obtainSystemContext(): Context? {
@@ -274,7 +303,7 @@ class MirrorUserService : IMirrorUserService.Stub {
         }
     }
 
-    // ==================== SHIZUKU DEVICE / AUDIO / VIDEO / INPUT PROBE ====================
+    // ==================== SHIZUKU DEVICE / AUDIO / VIDEO / INPUT / UHID PROBE ====================
 
     @SuppressLint("PrivateApi", "DiscouragedPrivateApi")
     override fun probeDeviceEnvironment(): String {
@@ -298,7 +327,8 @@ class MirrorUserService : IMirrorUserService.Stub {
             "android.permission.MODIFY_AUDIO_ROUTING",
             "android.permission.RECORD_AUDIO",
             "android.permission.CAPTURE_VIDEO_OUTPUT",
-            "android.permission.INJECT_EVENTS"
+            "android.permission.INJECT_EVENTS",
+            "android.permission.ADD_TRUSTED_DISPLAY"
         )
         sb.appendLine("Permissions:")
         for (p in perms) {
@@ -309,7 +339,9 @@ class MirrorUserService : IMirrorUserService.Stub {
         }
 
         val inputReady = ensureInputInjector()
+        val uhidFile = File("/dev/uhid")
         sb.appendLine("Input Injection: ready=$inputReady (${inputManagerObj?.javaClass?.simpleName ?: "none"})")
+        sb.appendLine("UHID Gamepad (/dev/uhid): exists=${uhidFile.exists()} read=${uhidFile.canRead()} write=${uhidFile.canWrite()}")
 
         sb.appendLine("Displays:")
         try {
@@ -386,7 +418,52 @@ class MirrorUserService : IMirrorUserService.Stub {
         else -> "TYPE_$type"
     }
 
-    // ==================== PRIVILEGED INPUT INJECTION (TOUCH / SCROLL / KEY / TEXT) ====================
+    // ==================== LAUNCHABLE APPS & LAUNCH ON VIRTUAL DISPLAY ====================
+
+    override fun listLaunchableApps(): Array<String> {
+        return try {
+            val ctx = getShellFakeContext()
+            val pm = ctx.packageManager
+            val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+            val resolved = pm.queryIntentActivities(intent, 0)
+            resolved.mapNotNull { ri ->
+                val ai = ri.activityInfo ?: return@mapNotNull null
+                val label = ri.loadLabel(pm)?.toString()?.replace("|", " ")?.trim()
+                    ?.ifEmpty { ai.packageName } ?: ai.packageName
+                val component = "${ai.packageName}/${ai.name}"
+                "$label|$component"
+            }.distinctBy { it.substringAfter("|") }
+                .sortedBy { it.substringBefore("|").lowercase(Locale.US) }
+                .toTypedArray()
+        } catch (t: Throwable) {
+            dlog("listLaunchableApps failed: ${t.message}")
+            emptyArray()
+        }
+    }
+
+    override fun launchAppOnDisplay(componentName: String?, displayId: Int): Boolean {
+        if (componentName.isNullOrBlank()) return false
+        val targetDisplay = if (displayId >= 0) displayId else activeVideoDisplayId
+        return try {
+            val cmd = arrayOf(
+                "am", "start",
+                "--display", targetDisplay.toString(),
+                "-f", "0x10200000", // FLAG_ACTIVITY_NEW_TASK | FLAG_ACTIVITY_RESET_TASK_IF_NEEDED
+                "-n", componentName
+            )
+            val proc = Runtime.getRuntime().exec(cmd)
+            val out = proc.inputStream.bufferedReader().readText().trim()
+            val err = proc.errorStream.bufferedReader().readText().trim()
+            val rc = proc.waitFor()
+            dlog("launchApp($componentName -> display=$targetDisplay): rc=$rc out='$out' err='$err'")
+            rc == 0
+        } catch (t: Throwable) {
+            dlog("launchAppOnDisplay failed: ${t.message}")
+            false
+        }
+    }
+
+    // ==================== PRIVILEGED INPUT INJECTION (TOUCH / SCROLL / KEY / GAMEPAD) ====================
 
     @Synchronized
     @SuppressLint("PrivateApi")
@@ -416,8 +493,19 @@ class MirrorUserService : IMirrorUserService.Stub {
         return false
     }
 
+    @SuppressLint("PrivateApi")
+    private fun applyDisplayId(event: InputEvent, displayId: Int) {
+        if (displayId <= 0) return
+        try {
+            InputEvent::class.java.getMethod("setDisplayId", Int::class.javaPrimitiveType)
+                .invoke(event, displayId)
+        } catch (_: Throwable) {
+        }
+    }
+
     private fun injectEvent(event: InputEvent): Boolean {
         if (!ensureInputInjector()) return false
+        applyDisplayId(event, activeVideoDisplayId)
         return try {
             val res = injectInputEventMethod!!.invoke(inputManagerObj, event, INJECT_INPUT_EVENT_MODE_ASYNC)
             (res as? Boolean) ?: true
@@ -428,10 +516,18 @@ class MirrorUserService : IMirrorUserService.Stub {
         }
     }
 
+    private fun getActiveInputDimensions(): Pair<Int, Int> {
+        if (isCustomVirtualDisplay && customDisplayWidth > 0 && customDisplayHeight > 0) {
+            return customDisplayWidth to customDisplayHeight
+        }
+        val info = getDisplayInfoFor(activeVideoDisplayId)
+        return info[0] to info[1]
+    }
+
     override fun injectTouch(action: Int, normX: Float, normY: Float): Boolean {
-        val info = getDisplayInfo()
-        val x = (normX.coerceIn(0f, 1f) * info[0])
-        val y = (normY.coerceIn(0f, 1f) * info[1])
+        val (w, h) = getActiveInputDimensions()
+        val x = normX.coerceIn(0f, 1f) * w
+        val y = normY.coerceIn(0f, 1f) * h
         val now = SystemClock.uptimeMillis()
 
         val motionAction = when (action) {
@@ -457,20 +553,8 @@ class MirrorUserService : IMirrorUserService.Stub {
         })
 
         val event = MotionEvent.obtain(
-            downTime,
-            now,
-            motionAction,
-            1,
-            props,
-            coords,
-            0,
-            0,
-            1f,
-            1f,
-            0,
-            0,
-            InputDevice.SOURCE_TOUCHSCREEN,
-            0
+            downTime, now, motionAction, 1, props, coords,
+            0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0
         )
         return try {
             injectEvent(event)
@@ -480,9 +564,9 @@ class MirrorUserService : IMirrorUserService.Stub {
     }
 
     override fun injectScroll(normX: Float, normY: Float, hScroll: Float, vScroll: Float): Boolean {
-        val info = getDisplayInfo()
-        val x = (normX.coerceIn(0f, 1f) * info[0])
-        val y = (normY.coerceIn(0f, 1f) * info[1])
+        val (w, h) = getActiveInputDimensions()
+        val x = normX.coerceIn(0f, 1f) * w
+        val y = normY.coerceIn(0f, 1f) * h
         val now = SystemClock.uptimeMillis()
 
         val props = arrayOf(MotionEvent.PointerProperties().apply {
@@ -497,20 +581,8 @@ class MirrorUserService : IMirrorUserService.Stub {
         })
 
         val event = MotionEvent.obtain(
-            now,
-            now,
-            MotionEvent.ACTION_SCROLL,
-            1,
-            props,
-            coords,
-            0,
-            0,
-            1f,
-            1f,
-            0,
-            0,
-            InputDevice.SOURCE_MOUSE,
-            0
+            now, now, MotionEvent.ACTION_SCROLL, 1, props, coords,
+            0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_MOUSE, 0
         )
         return try {
             injectEvent(event)
@@ -540,6 +612,107 @@ class MirrorUserService : IMirrorUserService.Stub {
             if (!injectEvent(ev)) ok = false
         }
         return ok
+    }
+
+    // Gamepad: Primary = real kernel /dev/uhid Xbox 360 HID gamepad; Fallback = InputManager SOURCE_GAMEPAD/JOYSTICK
+    override fun sendGamepadState(
+        lx: Float, ly: Float,
+        rx: Float, ry: Float,
+        l2: Float, r2: Float,
+        buttonsMask: Int,
+        hat: Int
+    ): Boolean {
+        val targetUniqueId = if (isCustomVirtualDisplay) activeVideoDisplayUniqueId else null
+        if (uhidGamepad.ensureOpen(targetUniqueId)) {
+            return uhidGamepad.sendReport(lx, ly, rx, ry, l2, r2, buttonsMask, hat)
+        }
+        // Fallback: InputManagerGlobal.injectInputEvent
+        return injectGamepadFallback(lx, ly, rx, ry, l2, r2, buttonsMask, hat)
+    }
+
+    override fun disconnectGamepad() {
+        uhidGamepad.close()
+        if (lastFallbackButtonsMask != 0) {
+            injectGamepadFallback(0f, 0f, 0f, 0f, 0f, 0f, 0, 0)
+        }
+    }
+
+    private fun injectGamepadFallback(
+        lx: Float, ly: Float,
+        rx: Float, ry: Float,
+        l2: Float, r2: Float,
+        buttonsMask: Int,
+        hat: Int
+    ): Boolean {
+        val now = SystemClock.uptimeMillis()
+
+        // Button edge changes -> KeyEvent (SOURCE_GAMEPAD)
+        val buttonMap = arrayOf(
+            0x0001 to KeyEvent.KEYCODE_BUTTON_A,
+            0x0002 to KeyEvent.KEYCODE_BUTTON_B,
+            0x0008 to KeyEvent.KEYCODE_BUTTON_X,
+            0x0010 to KeyEvent.KEYCODE_BUTTON_Y,
+            0x0040 to KeyEvent.KEYCODE_BUTTON_L1,
+            0x0080 to KeyEvent.KEYCODE_BUTTON_R1,
+            0x0400 to KeyEvent.KEYCODE_BUTTON_SELECT,
+            0x0800 to KeyEvent.KEYCODE_BUTTON_START,
+            0x1000 to KeyEvent.KEYCODE_BUTTON_MODE,
+            0x2000 to KeyEvent.KEYCODE_BUTTON_THUMBL,
+            0x4000 to KeyEvent.KEYCODE_BUTTON_THUMBR
+        )
+        val diff = lastFallbackButtonsMask xor buttonsMask
+        if (diff != 0) {
+            for ((bit, keyCode) in buttonMap) {
+                if ((diff and bit) != 0) {
+                    val action = if ((buttonsMask and bit) != 0) KeyEvent.ACTION_DOWN else KeyEvent.ACTION_UP
+                    val ke = KeyEvent(
+                        now, now, action, keyCode, 0, 0,
+                        KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_GAMEPAD
+                    )
+                    injectEvent(ke)
+                }
+            }
+            lastFallbackButtonsMask = buttonsMask
+        }
+
+        // Hat switch (1..8) -> AXIS_HAT_X / AXIS_HAT_Y
+        val hatX = when (hat) {
+            2, 3, 4 -> 1f
+            6, 7, 8 -> -1f
+            else -> 0f
+        }
+        val hatY = when (hat) {
+            8, 1, 2 -> -1f
+            4, 5, 6 -> 1f
+            else -> 0f
+        }
+
+        val props = arrayOf(MotionEvent.PointerProperties().apply {
+            id = 0
+            toolType = MotionEvent.TOOL_TYPE_UNKNOWN
+        })
+        val coords = arrayOf(MotionEvent.PointerCoords().apply {
+            setAxisValue(MotionEvent.AXIS_X, lx.coerceIn(-1f, 1f))
+            setAxisValue(MotionEvent.AXIS_Y, ly.coerceIn(-1f, 1f))
+            setAxisValue(MotionEvent.AXIS_Z, rx.coerceIn(-1f, 1f))
+            setAxisValue(MotionEvent.AXIS_RZ, ry.coerceIn(-1f, 1f))
+            setAxisValue(MotionEvent.AXIS_LTRIGGER, l2.coerceIn(0f, 1f))
+            setAxisValue(MotionEvent.AXIS_BRAKE, l2.coerceIn(0f, 1f))
+            setAxisValue(MotionEvent.AXIS_RTRIGGER, r2.coerceIn(0f, 1f))
+            setAxisValue(MotionEvent.AXIS_GAS, r2.coerceIn(0f, 1f))
+            setAxisValue(MotionEvent.AXIS_HAT_X, hatX)
+            setAxisValue(MotionEvent.AXIS_HAT_Y, hatY)
+        })
+
+        val ev = MotionEvent.obtain(
+            now, now, MotionEvent.ACTION_MOVE, 1, props, coords,
+            0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_JOYSTICK, 0
+        )
+        return try {
+            injectEvent(ev)
+        } finally {
+            ev.recycle()
+        }
     }
 
     // ==================== PRIVILEGED AUDIO CAPTURE (PCM16 / PCM FLOAT32 / OPUS) ====================
@@ -575,7 +748,6 @@ class MirrorUserService : IMirrorUserService.Stub {
         var actualCaptureEncoding = captureEncoding
         var recResult = openPrivilegedAudioRecord(shellCtx, captureFormat, audioMode)
 
-        // If native PCM_FLOAT failed on this HAL, retry capture with PCM_16BIT and upconvert to Float32 in software
         if (recResult == null && wantFloatCapture) {
             dlog("Native ENCODING_PCM_FLOAT unsupported by HAL; falling back to PCM16 -> Float32 conversion")
             actualCaptureEncoding = AudioFormat.ENCODING_PCM_16BIT
@@ -594,7 +766,6 @@ class MirrorUserService : IMirrorUserService.Stub {
 
         val (record, policy, captureMode) = recResult
 
-        // Prepare optional Opus MediaCodec encoder
         var opusEncoder: MediaCodec? = null
         var effectiveFormatCode = formatCode
         var effectiveSampleRate = if (targetSampleRate == 24_000 && formatCode == AUDIO_FMT_PCM16) 24_000 else CAPTURE_SAMPLE_RATE
@@ -650,7 +821,6 @@ class MirrorUserService : IMirrorUserService.Stub {
 
             try {
                 if (enc != null) {
-                    // Opus path: read exact 20ms (3840 bytes) PCM16 chunks -> MediaCodec Opus -> pipe
                     enc.start()
                     val pcmBuf = ByteArray(OPUS_FRAME_BYTES)
                     val outInfo = MediaCodec.BufferInfo()
@@ -659,10 +829,7 @@ class MirrorUserService : IMirrorUserService.Stub {
                         var filled = 0
                         while (filled < OPUS_FRAME_BYTES && audioRunning.get()) {
                             val r = record.read(pcmBuf, filled, OPUS_FRAME_BYTES - filled, AudioRecord.READ_BLOCKING)
-                            if (r > 0) filled += r else if (r < 0) {
-                                dlog("AudioRecord.read error $r (Opus)")
-                                break
-                            }
+                            if (r > 0) filled += r else if (r < 0) break
                         }
                         if (filled < OPUS_FRAME_BYTES) break
 
@@ -693,9 +860,7 @@ class MirrorUserService : IMirrorUserService.Stub {
                                 } finally {
                                     enc.releaseOutputBuffer(outIdx, false)
                                 }
-                            } else {
-                                break
-                            }
+                            } else break
                         }
 
                         val now = System.currentTimeMillis()
@@ -705,7 +870,6 @@ class MirrorUserService : IMirrorUserService.Stub {
                         }
                     }
                 } else if (actualCaptureEncoding == AudioFormat.ENCODING_PCM_FLOAT) {
-                    // Direct Float32 PCM capture
                     val directBuf = ByteBuffer.allocateDirect(PCMF32_READ_BYTES)
                     val copyBuf = ByteArray(PCMF32_READ_BYTES)
                     while (audioRunning.get()) {
@@ -717,16 +881,12 @@ class MirrorUserService : IMirrorUserService.Stub {
                             writeAudioPacket(AUDIO_FMT_PCMF32, 2, 0, CAPTURE_SAMPLE_RATE, System.nanoTime() / 1000L, copyBuf, read)
                             readCount++
                             totalBytes += read
-                        } else if (read < 0) {
-                            dlog("AudioRecord.read error $read (Float32)")
-                            break
-                        }
+                        } else if (read < 0) break
                     }
                 } else {
-                    // PCM16 capture (optionally upconverted to Float32, downsampled to 24kHz, or mixed to Mono)
                     val directBuf = ByteBuffer.allocateDirect(PCM16_READ_BYTES)
                     val rawBuf = ByteArray(PCM16_READ_BYTES)
-                    val procBuf = ByteArray(PCM16_READ_BYTES * 2) // large enough for Float32 upconversion
+                    val procBuf = ByteArray(PCM16_READ_BYTES * 2)
                     var windowPeak = 0
 
                     while (audioRunning.get()) {
@@ -747,7 +907,6 @@ class MirrorUserService : IMirrorUserService.Stub {
                             val tsUs = System.nanoTime() / 1000L
                             when {
                                 effectiveFormatCode == AUDIO_FMT_PCMF32 -> {
-                                    // Convert PCM16 LE -> IEEE Float32 LE
                                     val samples = read / 2
                                     val outBb = ByteBuffer.wrap(procBuf, 0, samples * 4).order(ByteOrder.LITTLE_ENDIAN)
                                     for (sIdx in 0 until samples) {
@@ -757,17 +916,15 @@ class MirrorUserService : IMirrorUserService.Stub {
                                     writeAudioPacket(AUDIO_FMT_PCMF32, 2, 0, CAPTURE_SAMPLE_RATE, tsUs, procBuf, samples * 4)
                                 }
                                 effectiveSampleRate == 24_000 -> {
-                                    // 2:1 averaged decimation (48kHz stereo -> 24kHz stereo)
-                                    val inFrames = read / 4
-                                    val outFrames = inFrames / 2
+                                    val outFrames = (read / 4) / 2
                                     var outPos = 0
                                     for (f in 0 until outFrames) {
-                                        val base0 = (f * 2) * 4
-                                        val base1 = base0 + 4
-                                        val l0 = ((rawBuf[base0 + 1].toInt() shl 8) or (rawBuf[base0].toInt() and 0xFF)).toShort().toInt()
-                                        val r0 = ((rawBuf[base0 + 3].toInt() shl 8) or (rawBuf[base0 + 2].toInt() and 0xFF)).toShort().toInt()
-                                        val l1 = ((rawBuf[base1 + 1].toInt() shl 8) or (rawBuf[base1].toInt() and 0xFF)).toShort().toInt()
-                                        val r1 = ((rawBuf[base1 + 3].toInt() shl 8) or (rawBuf[base1 + 2].toInt() and 0xFF)).toShort().toInt()
+                                        val b0 = (f * 2) * 4
+                                        val b1 = b0 + 4
+                                        val l0 = ((rawBuf[b0 + 1].toInt() shl 8) or (rawBuf[b0].toInt() and 0xFF)).toShort().toInt()
+                                        val r0 = ((rawBuf[b0 + 3].toInt() shl 8) or (rawBuf[b0 + 2].toInt() and 0xFF)).toShort().toInt()
+                                        val l1 = ((rawBuf[b1 + 1].toInt() shl 8) or (rawBuf[b1].toInt() and 0xFF)).toShort().toInt()
+                                        val r1 = ((rawBuf[b1 + 3].toInt() shl 8) or (rawBuf[b1 + 2].toInt() and 0xFF)).toShort().toInt()
                                         val lAvg = (l0 + l1) shr 1
                                         val rAvg = (r0 + r1) shr 1
                                         procBuf[outPos++] = (lAvg and 0xFF).toByte()
@@ -778,13 +935,12 @@ class MirrorUserService : IMirrorUserService.Stub {
                                     writeAudioPacket(AUDIO_FMT_PCM16, 2, 0, 24_000, tsUs, procBuf, outPos)
                                 }
                                 effectiveChannels == 1 -> {
-                                    // Stereo -> Mono mixdown (48kHz)
                                     val inFrames = read / 4
                                     var outPos = 0
                                     for (f in 0 until inFrames) {
-                                        val base = f * 4
-                                        val l = ((rawBuf[base + 1].toInt() shl 8) or (rawBuf[base].toInt() and 0xFF)).toShort().toInt()
-                                        val r = ((rawBuf[base + 3].toInt() shl 8) or (rawBuf[base + 2].toInt() and 0xFF)).toShort().toInt()
+                                        val b = f * 4
+                                        val l = ((rawBuf[b + 1].toInt() shl 8) or (rawBuf[b].toInt() and 0xFF)).toShort().toInt()
+                                        val r = ((rawBuf[b + 3].toInt() shl 8) or (rawBuf[b + 2].toInt() and 0xFF)).toShort().toInt()
                                         val mono = (l + r) shr 1
                                         procBuf[outPos++] = (mono and 0xFF).toByte()
                                         procBuf[outPos++] = ((mono shr 8) and 0xFF).toByte()
@@ -885,17 +1041,11 @@ class MirrorUserService : IMirrorUserService.Stub {
             when (strategy) {
                 "POLICY_RENDER" -> {
                     val res = tryCreateAudioPolicyRecord(shellCtx, format, "ROUTE_FLAG_LOOP_BACK_RENDER", errors)
-                    if (res != null) {
-                        candidateRecord = res.first
-                        candidatePolicy = res.second
-                    }
+                    if (res != null) { candidateRecord = res.first; candidatePolicy = res.second }
                 }
                 "POLICY_LOOPBACK" -> {
                     val res = tryCreateAudioPolicyRecord(shellCtx, format, "ROUTE_FLAG_LOOP_BACK", errors)
-                    if (res != null) {
-                        candidateRecord = res.first
-                        candidatePolicy = res.second
-                    }
+                    if (res != null) { candidateRecord = res.first; candidatePolicy = res.second }
                 }
                 "REMOTE_SUBMIX" -> {
                     candidateRecord = tryCreateRemoteSubmixRecord(shellCtx, format, minBuf * 4, errors)
@@ -904,9 +1054,7 @@ class MirrorUserService : IMirrorUserService.Stub {
 
             if (candidateRecord == null) continue
             if (candidateRecord.state != AudioRecord.STATE_INITIALIZED) {
-                val msg = "$strategy: state=${candidateRecord.state}"
-                dlog(msg)
-                errors.add(msg)
+                errors.add("$strategy: state=${candidateRecord.state}")
                 try { candidateRecord.release() } catch (_: Throwable) {}
                 unregisterAudioPolicy(candidatePolicy)
                 continue
@@ -924,9 +1072,7 @@ class MirrorUserService : IMirrorUserService.Stub {
                 }
                 return Triple(candidateRecord, candidatePolicy, strategy)
             } catch (t: Throwable) {
-                val msg = "$strategy startRecording threw: ${t.javaClass.simpleName}: ${t.message}"
-                dlog(msg)
-                errors.add(msg)
+                errors.add("$strategy startRecording threw: ${t.message}")
                 try { candidateRecord.release() } catch (_: Throwable) {}
                 unregisterAudioPolicy(candidatePolicy)
             }
@@ -974,19 +1120,15 @@ class MirrorUserService : IMirrorUserService.Stub {
                 if (includeVoiceComm && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                     usages.add(AudioAttributes.USAGE_VOICE_COMMUNICATION)
                     try {
-                        ruleBuilderClass.getMethod(
-                            "voiceCommunicationCaptureAllowed",
-                            Boolean::class.javaPrimitiveType
-                        ).invoke(ruleBuilder, true)
-                    } catch (_: Throwable) {
-                    }
+                        ruleBuilderClass.getMethod("voiceCommunicationCaptureAllowed", Boolean::class.javaPrimitiveType)
+                            .invoke(ruleBuilder, true)
+                    } catch (_: Throwable) {}
                 }
 
                 val ruleMatchUsage = ruleClass.getField("RULE_MATCH_ATTRIBUTE_USAGE").getInt(null)
                 val addMixRule = ruleBuilderClass.getMethod("addMixRule", Int::class.javaPrimitiveType, Any::class.java)
                 for (usage in usages) {
-                    val attrs = AudioAttributes.Builder().setUsage(usage).build()
-                    addMixRule.invoke(ruleBuilder, ruleMatchUsage, attrs)
+                    addMixRule.invoke(ruleBuilder, ruleMatchUsage, AudioAttributes.Builder().setUsage(usage).build())
                 }
                 val mixingRule = ruleBuilderClass.getMethod("build").invoke(ruleBuilder)
 
@@ -1015,8 +1157,6 @@ class MirrorUserService : IMirrorUserService.Stub {
                     val am = ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
                     if (am != null) {
                         status = AudioManager::class.java.getMethod("registerAudioPolicy", policyClass).invoke(am, policyObj) as Int
-                        policyStatus = try { policyClass.getMethod("getStatus").invoke(policyObj) as? Int ?: -1 } catch (_: Throwable) { -1 }
-                        dlog("registerAudioPolicy(instance) -> status=$status policyStatus=$policyStatus")
                     }
                 }
                 if (status != 0) {
@@ -1040,9 +1180,7 @@ class MirrorUserService : IMirrorUserService.Stub {
                     dlog("AudioPolicy sink ready ($routeFlagName/$profileName, state=${record.state})")
                     return record to policyObj!!
                 }
-                val failMsg = "AudioPolicy($routeFlagName/$profileName) sink=${record?.state} (policyStatus=$policyStatus, mixReg='$mixReg')"
-                dlog(failMsg)
-                errors.add(failMsg)
+                errors.add("AudioPolicy($routeFlagName/$profileName) sink=${record?.state}")
                 record?.release()
                 unregisterAudioPolicy(policyObj)
             } catch (t: Throwable) {
@@ -1074,9 +1212,7 @@ class MirrorUserService : IMirrorUserService.Stub {
             val attrs = attrBuilder.build()
 
             val minBuf = AudioRecord.getMinBufferSize(
-                format.sampleRate,
-                AudioFormat.CHANNEL_IN_STEREO,
-                format.encoding
+                format.sampleRate, AudioFormat.CHANNEL_IN_STEREO, format.encoding
             ).coerceAtLeast(PCM16_READ_BYTES * 2)
 
             val recBuilder = AudioRecord.Builder()
@@ -1090,10 +1226,7 @@ class MirrorUserService : IMirrorUserService.Stub {
             }
             val rec = recBuilder.build()
             dlog("Direct policy sink AudioRecord (addr=$mixRegistration): state=${rec.state}")
-            if (rec.state == AudioRecord.STATE_INITIALIZED) rec else {
-                rec.release()
-                null
-            }
+            if (rec.state == AudioRecord.STATE_INITIALIZED) rec else { rec.release(); null }
         } catch (t: Throwable) {
             val root = t.cause ?: t
             dlog("Direct policy sink fallback failed (addr=$mixRegistration): ${root.javaClass.simpleName}: ${root.message}")
@@ -1141,8 +1274,7 @@ class MirrorUserService : IMirrorUserService.Stub {
             unregister.isAccessible = true
             unregister.invoke(null, policy)
             dlog("Unregistered AudioPolicy")
-        } catch (t: Throwable) {
-            dlog("unregisterAudioPolicyAsyncStatic warning: ${t.message}")
+        } catch (_: Throwable) {
         }
     }
 
@@ -1174,7 +1306,7 @@ class MirrorUserService : IMirrorUserService.Stub {
         cleanupAudioResources()
     }
 
-    // ==================== PRIVILEGED VIDEO CAPTURE + HARDWARE ENCODE ====================
+    // ==================== PRIVILEGED VIDEO CAPTURE (MIRROR OR CUSTOM VIRTUAL DISPLAY) ====================
 
     override fun startVideo(
         writeFd: ParcelFileDescriptor?,
@@ -1182,7 +1314,9 @@ class MirrorUserService : IMirrorUserService.Stub {
         width: Int,
         height: Int,
         bitrateBps: Int,
-        fps: Int
+        fps: Int,
+        createNewDisplay: Boolean,
+        virtualDpi: Int
     ): Boolean {
         if (writeFd == null || mimeType.isNullOrBlank()) {
             lastError = "Invalid video arguments"
@@ -1191,11 +1325,12 @@ class MirrorUserService : IMirrorUserService.Stub {
         stopVideo()
         ensureShellWorkarounds()
 
-        val safeW = (width and 0xFFFFFFF0.toInt()).coerceIn(256, 4096)
-        val safeH = (height and 0xFFFFFFF0.toInt()).coerceIn(256, 4096)
-        val safeBitrate = bitrateBps.coerceIn(500_000, 30_000_000)
-        val safeFps = fps.coerceIn(10, 120)
-        dlog("startVideo(mime=$mimeType ${safeW}x${safeH} ${safeBitrate}bps ${safeFps}fps)")
+        val safeW = (width and 0xFFFFFFF0.toInt()).coerceIn(256, 3840)
+        val safeH = (height and 0xFFFFFFF0.toInt()).coerceIn(256, 3840)
+        val safeBitrate = bitrateBps.coerceIn(500_000, 45_000_000)
+        val safeFps = fps.coerceIn(15, 120)
+        val safeDpi = virtualDpi.coerceIn(120, 640)
+        dlog("startVideo(mime=$mimeType ${safeW}x${safeH}@${safeFps}fps ${safeBitrate}bps newDisplay=$createNewDisplay dpi=$safeDpi)")
 
         val codecResult = createAndConfigureHardwareEncoder(mimeType, safeW, safeH, safeBitrate, safeFps)
         if (codecResult == null) {
@@ -1214,9 +1349,14 @@ class MirrorUserService : IMirrorUserService.Stub {
             return false
         }
 
-        val displayMode = createMirrorDisplay(safeW, safeH, inputSurface)
+        val displayMode = if (createNewDisplay) {
+            createCustomVirtualDisplay(safeW, safeH, safeDpi, safeFps, inputSurface)
+        } else {
+            createMirrorDisplay(safeW, safeH, inputSurface)
+        }
+
         if (displayMode == null) {
-            lastError = lastError.ifEmpty { "Failed to create privileged mirror display" }
+            lastError = lastError.ifEmpty { "Failed to create display" }
             dlog(lastError)
             inputSurface.release()
             codec.release()
@@ -1228,7 +1368,7 @@ class MirrorUserService : IMirrorUserService.Stub {
         videoInputSurface = inputSurface
         videoFd = writeFd
         videoRunning.set(true)
-        lastError = "Video OK ($displayMode / $codecName)"
+        lastError = "Video OK ($displayMode · id=$activeVideoDisplayId · $codecName · ${safeFps}fps)"
         dlog(lastError)
 
         val thread = Thread({
@@ -1240,7 +1380,7 @@ class MirrorUserService : IMirrorUserService.Stub {
             try {
                 codec.start()
                 while (videoRunning.get()) {
-                    val index = codec.dequeueOutputBuffer(bufferInfo, 25_000L)
+                    val index = codec.dequeueOutputBuffer(bufferInfo, 15_000L)
                     if (index >= 0) {
                         try {
                             val outBuf = codec.getOutputBuffer(index)
@@ -1312,6 +1452,7 @@ class MirrorUserService : IMirrorUserService.Stub {
                 if (lowLatencyExtras) {
                     setInteger(MediaFormat.KEY_PRIORITY, 0)
                     setInteger(MediaFormat.KEY_LATENCY, 0)
+                    setInteger(MediaFormat.KEY_OPERATING_RATE, fps)
                     setInteger(MediaFormat.KEY_PREPEND_HEADER_TO_SYNC_FRAMES, 1)
                     setFloat("max-fps-to-encoder", fps.toFloat())
                 }
@@ -1321,11 +1462,7 @@ class MirrorUserService : IMirrorUserService.Stub {
         for (extras in listOf(true, false)) {
             var codec: MediaCodec? = null
             try {
-                codec = if (hwName != null) {
-                    MediaCodec.createByCodecName(hwName)
-                } else {
-                    MediaCodec.createEncoderByType(mimeType)
-                }
+                codec = if (hwName != null) MediaCodec.createByCodecName(hwName) else MediaCodec.createEncoderByType(mimeType)
                 codec.configure(buildFormat(extras), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
                 val actualName = codec.name
                 dlog("Configured encoder $actualName ${width}x${height}@${fps}fps ${bitrateBps}bps (extras=$extras)")
@@ -1339,9 +1476,141 @@ class MirrorUserService : IMirrorUserService.Stub {
         return null
     }
 
+    /**
+     * Creates a brand-new independent VirtualDisplay (scrcpy --new-display style) with optional
+     * 90/120 Hz requested refresh rate on Android 13-15.
+     */
+    @SuppressLint("PrivateApi", "DiscouragedPrivateApi")
+    private fun createCustomVirtualDisplay(
+        width: Int,
+        height: Int,
+        dpi: Int,
+        fps: Int,
+        surface: Surface
+    ): String? {
+        val ctx = getShellFakeContext()
+        val baseFlags = DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC or
+            DisplayManager.VIRTUAL_DISPLAY_FLAG_PRESENTATION or
+            DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY or
+            VD_FLAG_SUPPORTS_TOUCH or
+            VD_FLAG_ROTATES_WITH_CONTENT or
+            VD_FLAG_DESTROY_CONTENT_ON_REMOVAL or
+            VD_FLAG_SHOULD_SHOW_SYSTEM_DECORATIONS
+
+        var fullFlags = baseFlags
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            fullFlags = fullFlags or VD_FLAG_TRUSTED or VD_FLAG_OWN_DISPLAY_GROUP or
+                VD_FLAG_ALWAYS_UNLOCKED or VD_FLAG_TOUCH_FEEDBACK_DISABLED
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                fullFlags = fullFlags or VD_FLAG_OWN_FOCUS or VD_FLAG_DEVICE_DISPLAY_GROUP
+            }
+        }
+
+        val flagAttempts = if (fullFlags != baseFlags) listOf("full" to fullFlags, "safe" to baseFlags) else listOf("base" to baseFlags)
+        val errors = mutableListOf<String>()
+
+        val dmCtor = try {
+            DisplayManager::class.java.getDeclaredConstructor(Context::class.java).apply { isAccessible = true }
+        } catch (_: Throwable) { null }
+        val dm = try {
+            dmCtor?.newInstance(ctx) ?: (ctx.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager)
+        } catch (_: Throwable) {
+            ctx.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+        }
+
+        if (dm == null) {
+            lastError = "DisplayManager unavailable"
+            return null
+        }
+
+        for ((label, flags) in flagAttempts) {
+            // Attempt 1: VirtualDisplayConfig.Builder with setRequestedRefreshRate(fps) on Android 13-15
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                try {
+                    val vdcClass = Class.forName("android.hardware.display.VirtualDisplayConfig")
+                    val builderClass = Class.forName("android.hardware.display.VirtualDisplayConfig\$Builder")
+                    val builder = builderClass.getConstructor(
+                        String::class.java,
+                        Int::class.javaPrimitiveType,
+                        Int::class.javaPrimitiveType,
+                        Int::class.javaPrimitiveType
+                    ).newInstance("AD-Mirror-VD", width, height, dpi)
+
+                    builderClass.getMethod("setSurface", Surface::class.java).invoke(builder, surface)
+                    builderClass.getMethod("setFlags", Int::class.javaPrimitiveType).invoke(builder, flags)
+                    var appliedRefresh = false
+                    try {
+                        builderClass.getMethod("setRequestedRefreshRate", Float::class.javaPrimitiveType)
+                            .invoke(builder, fps.toFloat())
+                        appliedRefresh = true
+                    } catch (_: Throwable) {
+                    }
+                    val config = builderClass.getMethod("build").invoke(builder)
+
+                    val createMethod = DisplayManager::class.java.getMethod(
+                        "createVirtualDisplay",
+                        vdcClass,
+                        Handler::class.java,
+                        VirtualDisplay.Callback::class.java
+                    )
+                    val vd = createMethod.invoke(dm, config, null, null) as? VirtualDisplay
+                    if (vd != null) {
+                        onVirtualDisplayCreated(vd, width, height)
+                        dlog("Custom VirtualDisplay created via VirtualDisplayConfig($label, reqHz=${if (appliedRefresh) fps else 60}): id=$activeVideoDisplayId ${width}x${height}@${dpi}dpi")
+                        return "VirtualDisplay(${if (appliedRefresh) "${fps}Hz" else "60Hz"})"
+                    }
+                } catch (t: Throwable) {
+                    val msg = t.cause?.message ?: t.message ?: t.javaClass.simpleName
+                    dlog("VirtualDisplayConfig($label) failed: $msg")
+                    errors.add("VDC($label): $msg")
+                }
+            }
+
+            // Attempt 2: Standard DisplayManager.createVirtualDisplay(name, w, h, dpi, surface, flags)
+            try {
+                val vd = dm.createVirtualDisplay("AD-Mirror-VD", width, height, dpi, surface, flags)
+                if (vd != null) {
+                    onVirtualDisplayCreated(vd, width, height)
+                    dlog("Custom VirtualDisplay created via DisplayManager($label): id=$activeVideoDisplayId ${width}x${height}@${dpi}dpi")
+                    return "VirtualDisplay($label)"
+                }
+            } catch (t: Throwable) {
+                val msg = t.cause?.message ?: t.message ?: t.javaClass.simpleName
+                dlog("DisplayManager.createVirtualDisplay($label) failed: $msg")
+                errors.add("DM($label): $msg")
+            }
+        }
+
+        lastError = "Custom VirtualDisplay failed: ${errors.joinToString(" | ")}"
+        return null
+    }
+
+    @SuppressLint("PrivateApi")
+    private fun onVirtualDisplayCreated(vd: VirtualDisplay, width: Int, height: Int) {
+        virtualDisplay = vd
+        isCustomVirtualDisplay = true
+        customDisplayWidth = width
+        customDisplayHeight = height
+        activeVideoDisplayId = vd.display.displayId
+        activeVideoDisplayUniqueId = try {
+            val dmgClass = Class.forName("android.hardware.display.DisplayManagerGlobal")
+            val dmg = dmgClass.getDeclaredMethod("getInstance").invoke(null)
+            val info = dmgClass.getMethod("getDisplayInfo", Int::class.javaPrimitiveType)
+                .invoke(dmg, activeVideoDisplayId)
+            info?.javaClass?.getField("uniqueId")?.get(info) as? String
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
     @SuppressLint("PrivateApi")
     private fun createMirrorDisplay(width: Int, height: Int, surface: Surface): String? {
         val errors = mutableListOf<String>()
+        isCustomVirtualDisplay = false
+        customDisplayWidth = 0
+        customDisplayHeight = 0
+        activeVideoDisplayId = Display.DEFAULT_DISPLAY
+        activeVideoDisplayUniqueId = null
 
         try {
             val method = DisplayManager::class.java.getMethod(
@@ -1421,8 +1690,7 @@ class MirrorUserService : IMirrorUserService.Stub {
                 Class.forName("android.view.SurfaceControl")
                     .getMethod("destroyDisplay", IBinder::class.java)
                     .invoke(null, token)
-            } catch (_: Throwable) {
-            }
+            } catch (_: Throwable) {}
         }
         surfaceControlDisplayToken = null
 
@@ -1435,6 +1703,12 @@ class MirrorUserService : IMirrorUserService.Stub {
 
         try { videoFd?.close() } catch (_: Throwable) {}
         videoFd = null
+
+        activeVideoDisplayId = Display.DEFAULT_DISPLAY
+        activeVideoDisplayUniqueId = null
+        isCustomVirtualDisplay = false
+        customDisplayWidth = 0
+        customDisplayHeight = 0
     }
 
     override fun stopVideo() {
@@ -1454,13 +1728,15 @@ class MirrorUserService : IMirrorUserService.Stub {
 
     // ==================== DISPLAY INFO, CODECS & DOZE ====================
 
+    override fun getDisplayInfo(): IntArray = getDisplayInfoFor(Display.DEFAULT_DISPLAY)
+
     @SuppressLint("PrivateApi")
-    override fun getDisplayInfo(): IntArray {
+    private fun getDisplayInfoFor(displayId: Int): IntArray {
         try {
             val dmgClass = Class.forName("android.hardware.display.DisplayManagerGlobal")
             val dmg = dmgClass.getDeclaredMethod("getInstance").invoke(null)
             val info = dmgClass.getMethod("getDisplayInfo", Int::class.javaPrimitiveType)
-                .invoke(dmg, Display.DEFAULT_DISPLAY)
+                .invoke(dmg, displayId)
             if (info != null) {
                 val w = info.javaClass.getField("logicalWidth").getInt(info)
                 val h = info.javaClass.getField("logicalHeight").getInt(info)
@@ -1473,7 +1749,7 @@ class MirrorUserService : IMirrorUserService.Stub {
         try {
             val ctx = getShellFakeContext()
             val dm = ctx.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
-            val display = dm?.getDisplay(Display.DEFAULT_DISPLAY)
+            val display = dm?.getDisplay(displayId)
             if (display != null) {
                 val mode = display.mode
                 val rot = display.rotation

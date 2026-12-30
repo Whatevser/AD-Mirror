@@ -35,6 +35,8 @@ import com.admirror.app.model.AudioBufferPreset
 import com.admirror.app.model.AudioCaptureMode
 import com.admirror.app.model.AudioQualityPreset
 import com.admirror.app.model.DebugLog
+import com.admirror.app.model.DisplayMode
+import com.admirror.app.model.LaunchableApp
 import com.admirror.app.model.MirrorStateHolder
 import com.admirror.app.model.MirrorUiState
 import com.admirror.app.model.ResolutionPreset
@@ -42,6 +44,7 @@ import com.admirror.app.model.SettingsStore
 import com.admirror.app.model.ShizukuStatus
 import com.admirror.app.model.VideoCodec
 import com.admirror.app.model.VideoSettings
+import com.admirror.app.model.VirtualDisplayPreset
 import com.admirror.app.server.NetworkUtils
 import com.admirror.app.service.MirrorForegroundService
 import com.admirror.app.shizuku.ShizukuBridge
@@ -53,7 +56,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var binding: ActivityMainBinding
     private var suppressListeners = false
     private var displayedCodecs: List<VideoCodec> = emptyList()
-    private val fpsOptions = listOf(30, 60)
+    private var displayedApps: List<LaunchableApp> = emptyList()
+    private val fpsOptions = listOf(30, 60, 90, 120)
 
     private val notificationPermLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -81,7 +85,6 @@ class MainActivity : AppCompatActivity() {
 
         applySystemBarInsets()
         ShizukuBridge.init(this)
-        // Load persisted settings AFTER ShizukuBridge.init populates availableCodecs
         SettingsStore.loadIntoState(this)
         refreshLanIpAndDoze()
         requestNotificationPermissionIfNeeded()
@@ -139,28 +142,31 @@ class MainActivity : AppCompatActivity() {
 
     private fun setupStaticSpinners() {
         binding.spinnerAudioQuality.adapter = ArrayAdapter(
-            this,
-            android.R.layout.simple_spinner_dropdown_item,
+            this, android.R.layout.simple_spinner_dropdown_item,
             AudioQualityPreset.entries.map { it.displayName }
         )
         binding.spinnerAudioBuffer.adapter = ArrayAdapter(
-            this,
-            android.R.layout.simple_spinner_dropdown_item,
+            this, android.R.layout.simple_spinner_dropdown_item,
             AudioBufferPreset.entries.map { it.displayName }
         )
         binding.spinnerAudioMode.adapter = ArrayAdapter(
-            this,
-            android.R.layout.simple_spinner_dropdown_item,
+            this, android.R.layout.simple_spinner_dropdown_item,
             AudioCaptureMode.entries.map { it.displayName }
         )
+        binding.spinnerDisplayMode.adapter = ArrayAdapter(
+            this, android.R.layout.simple_spinner_dropdown_item,
+            DisplayMode.entries.map { it.displayName }
+        )
+        binding.spinnerVdPreset.adapter = ArrayAdapter(
+            this, android.R.layout.simple_spinner_dropdown_item,
+            VirtualDisplayPreset.entries.map { it.displayName }
+        )
         binding.spinnerResolution.adapter = ArrayAdapter(
-            this,
-            android.R.layout.simple_spinner_dropdown_item,
+            this, android.R.layout.simple_spinner_dropdown_item,
             ResolutionPreset.entries.map { it.displayName }
         )
         binding.spinnerFps.adapter = ArrayAdapter(
-            this,
-            android.R.layout.simple_spinner_dropdown_item,
+            this, android.R.layout.simple_spinner_dropdown_item,
             fpsOptions.map { "$it fps" }
         )
     }
@@ -189,8 +195,8 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        binding.txtHttpUrl.setOnClickListener { copyToClipboard(binding.txtHttpUrl.text.toString()) }
-        binding.txtHttpsUrl.setOnClickListener { copyToClipboard(binding.txtHttpsUrl.text.toString()) }
+        binding.txtHttpUrl.setOnClickListener { copyToClipboard("AD-Mirror URL", binding.txtHttpUrl.text.toString()) }
+        binding.txtHttpsUrl.setOnClickListener { copyToClipboard("AD-Mirror URL", binding.txtHttpsUrl.text.toString()) }
 
         binding.switchHttps.setOnCheckedChangeListener { _, isChecked ->
             if (suppressListeners) return@setOnCheckedChangeListener
@@ -210,83 +216,108 @@ class MainActivity : AppCompatActivity() {
             updateAudioState { it.copy(audioEnabled = isChecked) }
         }
 
-        binding.spinnerAudioQuality.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
-                if (suppressListeners) return
-                val preset = AudioQualityPreset.entries.getOrNull(position) ?: return
-                DebugLog.log("UI", "Audio quality -> ${preset.id}")
-                updateAudioState { it.copy(audioQuality = preset) }
-            }
-            override fun onNothingSelected(parent: AdapterView<*>?) {}
+        binding.spinnerAudioQuality.onItemSelectedListener = simpleSelectListener { pos ->
+            val preset = AudioQualityPreset.entries.getOrNull(pos) ?: return@simpleSelectListener
+            DebugLog.log("UI", "Audio quality -> ${preset.id}")
+            updateAudioState { it.copy(audioQuality = preset) }
         }
 
-        binding.spinnerAudioBuffer.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
-                if (suppressListeners) return
-                val buf = AudioBufferPreset.entries.getOrNull(position) ?: return
-                MirrorStateHolder.update { it.copy(audioBuffer = buf) }
-                SettingsStore.saveFromState(this@MainActivity)
-                if (MirrorStateHolder.current().serverRunning) {
-                    startService(Intent(this@MainActivity, MirrorForegroundService::class.java).apply {
-                        action = MirrorForegroundService.ACTION_UPDATE_CONTROL
-                    })
-                }
-            }
-            override fun onNothingSelected(parent: AdapterView<*>?) {}
+        binding.spinnerAudioBuffer.onItemSelectedListener = simpleSelectListener { pos ->
+            val buf = AudioBufferPreset.entries.getOrNull(pos) ?: return@simpleSelectListener
+            MirrorStateHolder.update { it.copy(audioBuffer = buf) }
+            SettingsStore.saveFromState(this)
+            notifyControlUpdated()
         }
 
-        binding.spinnerAudioMode.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
-                if (suppressListeners) return
-                val mode = AudioCaptureMode.entries.getOrNull(position) ?: AudioCaptureMode.AUTO
-                DebugLog.log("UI", "Audio mode -> ${mode.name}")
-                updateAudioState { it.copy(audioMode = mode) }
-            }
-            override fun onNothingSelected(parent: AdapterView<*>?) {}
+        binding.spinnerAudioMode.onItemSelectedListener = simpleSelectListener { pos ->
+            val mode = AudioCaptureMode.entries.getOrNull(pos) ?: AudioCaptureMode.AUTO
+            DebugLog.log("UI", "Audio mode -> ${mode.name}")
+            updateAudioState { it.copy(audioMode = mode) }
         }
 
-        // Video & Control Settings
+        // Video & Virtual Display Settings
         binding.switchVideoDefault.setOnCheckedChangeListener { _, isChecked ->
             if (suppressListeners) return@setOnCheckedChangeListener
             updateVideoSettings { it.copy(enabled = isChecked) }
         }
 
-        binding.spinnerCodec.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
-                if (suppressListeners) return
-                val codec = displayedCodecs.getOrNull(position) ?: return
-                updateVideoSettings { it.copy(codec = codec) }
-            }
-            override fun onNothingSelected(parent: AdapterView<*>?) {}
+        binding.spinnerDisplayMode.onItemSelectedListener = simpleSelectListener { pos ->
+            val mode = DisplayMode.entries.getOrNull(pos) ?: return@simpleSelectListener
+            updateVideoSettings { it.copy(displayMode = mode) }
         }
 
-        binding.spinnerResolution.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
-                if (suppressListeners) return
-                val preset = ResolutionPreset.entries.getOrNull(position) ?: return
-                binding.editCustomMaxDim.visibility =
-                    if (preset == ResolutionPreset.CUSTOM) View.VISIBLE else View.GONE
-                updateVideoSettings { it.copy(resolutionPreset = preset) }
-            }
-            override fun onNothingSelected(parent: AdapterView<*>?) {}
+        binding.spinnerVdPreset.onItemSelectedListener = simpleSelectListener { pos ->
+            val preset = VirtualDisplayPreset.entries.getOrNull(pos) ?: return@simpleSelectListener
+            updateVideoSettings { it.copy(virtualDisplayPreset = preset) }
         }
 
-        binding.editCustomMaxDim.addTextChangedListener(object : TextWatcher {
-            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
-            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
-            override fun afterTextChanged(s: Editable?) {
-                if (suppressListeners) return
-                val dim = s?.toString()?.toIntOrNull() ?: return
-                if (dim in 320..4096) {
-                    updateVideoSettings { it.copy(customMaxDimension = dim) }
+        binding.editVdWidth.addTextChangedListener(numberWatcher(480..3840) { w ->
+            updateVideoSettings { it.copy(virtualWidth = w) }
+        })
+        binding.editVdHeight.addTextChangedListener(numberWatcher(320..2160) { h ->
+            updateVideoSettings { it.copy(virtualHeight = h) }
+        })
+        binding.editVdDpi.addTextChangedListener(numberWatcher(120..640) { dpi ->
+            updateVideoSettings { it.copy(virtualDpi = dpi) }
+        })
+
+        binding.spinnerLaunchApp.onItemSelectedListener = simpleSelectListener { pos ->
+            val app = displayedApps.getOrNull(pos) ?: return@simpleSelectListener
+            MirrorStateHolder.update { it.copy(selectedLaunchApp = app.component) }
+            SettingsStore.saveFromState(this)
+        }
+
+        binding.switchAutoLaunchApp.setOnCheckedChangeListener { _, isChecked ->
+            if (suppressListeners) return@setOnCheckedChangeListener
+            MirrorStateHolder.update { it.copy(autoLaunchApp = isChecked) }
+            SettingsStore.saveFromState(this)
+        }
+
+        binding.btnLaunchAppNow.setOnClickListener {
+            val state = MirrorStateHolder.current()
+            val comp = state.selectedLaunchApp
+            if (comp.isBlank()) {
+                Toast.makeText(this, "No app selected yet (wait for Shizuku)", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            if (state.serverRunning) {
+                startService(Intent(this, MirrorForegroundService::class.java).apply {
+                    action = MirrorForegroundService.ACTION_LAUNCH_APP
+                    putExtra(MirrorForegroundService.EXTRA_COMPONENT_NAME, comp)
+                })
+                Toast.makeText(this, "Launching on display #${state.activeDisplayId}...", Toast.LENGTH_SHORT).show()
+            } else {
+                lifecycleScope.launch(Dispatchers.IO) {
+                    val ok = ShizukuBridge.launchApp(comp, state.activeDisplayId)
+                    runOnUiThread {
+                        Toast.makeText(
+                            this@MainActivity,
+                            if (ok) "Launched app on display #${state.activeDisplayId}" else "Launch failed (check Debug Console)",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
                 }
             }
+        }
+
+        binding.spinnerCodec.onItemSelectedListener = simpleSelectListener { pos ->
+            val codec = displayedCodecs.getOrNull(pos) ?: return@simpleSelectListener
+            updateVideoSettings { it.copy(codec = codec) }
+        }
+
+        binding.spinnerResolution.onItemSelectedListener = simpleSelectListener { pos ->
+            val preset = ResolutionPreset.entries.getOrNull(pos) ?: return@simpleSelectListener
+            binding.editCustomMaxDim.visibility = if (preset == ResolutionPreset.CUSTOM) View.VISIBLE else View.GONE
+            updateVideoSettings { it.copy(resolutionPreset = preset) }
+        }
+
+        binding.editCustomMaxDim.addTextChangedListener(numberWatcher(320..4096) { dim ->
+            updateVideoSettings { it.copy(customMaxDimension = dim) }
         })
 
         binding.seekBitrate.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
-                val mbps = progress + 1
-                binding.txtBitrateLabel.text = "$mbps Mbps"
+                binding.txtBitrateLabel.text = "${progress + 1} Mbps"
             }
             override fun onStartTrackingTouch(seekBar: SeekBar?) {}
             override fun onStopTrackingTouch(seekBar: SeekBar?) {
@@ -296,35 +327,30 @@ class MainActivity : AppCompatActivity() {
             }
         })
 
-        binding.spinnerFps.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
-                if (suppressListeners) return
-                val fps = fpsOptions.getOrNull(position) ?: 30
-                updateVideoSettings { it.copy(fps = fps) }
-            }
-            override fun onNothingSelected(parent: AdapterView<*>?) {}
+        binding.spinnerFps.onItemSelectedListener = simpleSelectListener { pos ->
+            val fps = fpsOptions.getOrNull(pos) ?: 30
+            updateVideoSettings { it.copy(fps = fps) }
         }
 
         binding.switchInteractiveControl.setOnCheckedChangeListener { _, isChecked ->
             if (suppressListeners) return@setOnCheckedChangeListener
             MirrorStateHolder.update { it.copy(interactiveControlEnabled = isChecked) }
             SettingsStore.saveFromState(this)
-            if (MirrorStateHolder.current().serverRunning) {
-                startService(Intent(this, MirrorForegroundService::class.java).apply {
-                    action = MirrorForegroundService.ACTION_UPDATE_CONTROL
-                })
-            }
+            notifyControlUpdated()
+        }
+
+        binding.switchGamepad.setOnCheckedChangeListener { _, isChecked ->
+            if (suppressListeners) return@setOnCheckedChangeListener
+            MirrorStateHolder.update { it.copy(gamepadEnabled = isChecked) }
+            SettingsStore.saveFromState(this)
+            notifyControlUpdated()
         }
 
         binding.switchAutoRotate.setOnCheckedChangeListener { _, isChecked ->
             if (suppressListeners) return@setOnCheckedChangeListener
             MirrorStateHolder.update { it.copy(autoRotateVideo = isChecked) }
             SettingsStore.saveFromState(this)
-            if (MirrorStateHolder.current().serverRunning) {
-                startService(Intent(this, MirrorForegroundService::class.java).apply {
-                    action = MirrorForegroundService.ACTION_UPDATE_CONTROL
-                })
-            }
+            notifyControlUpdated()
         }
 
         // Doze & MediaProjection
@@ -333,22 +359,39 @@ class MainActivity : AppCompatActivity() {
             toggleDozeWhitelist(isChecked)
         }
 
-        binding.btnOpenAppSettings.setOnClickListener {
-            openAppSettings()
-        }
+        binding.btnOpenAppSettings.setOnClickListener { openAppSettings() }
 
         binding.btnMediaProjectionFallback.setOnClickListener {
             val mgr = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
             mediaProjectionLauncher.launch(mgr.createScreenCaptureIntent())
         }
 
-        // Debug Console
+        // Debug Console buttons (all with guaranteed UI updates + Toast confirmation)
         binding.btnRefreshDebug.setOnClickListener {
-            lifecycleScope.launch(Dispatchers.IO) { ShizukuBridge.syncRemoteDebugLogs() }
+            lifecycleScope.launch(Dispatchers.IO) {
+                ShizukuBridge.syncRemoteDebugLogs()
+                val text = DebugLog.buildFullReport()
+                runOnUiThread {
+                    binding.txtDebugLog.text = text.ifBlank { "(no logs yet)" }
+                    Toast.makeText(this@MainActivity, "Debug log refreshed (${text.length} chars)", Toast.LENGTH_SHORT).show()
+                }
+            }
         }
 
         binding.btnRunProbe.setOnClickListener {
-            lifecycleScope.launch(Dispatchers.IO) { ShizukuBridge.runEnvironmentProbe() }
+            lifecycleScope.launch(Dispatchers.IO) {
+                val report = ShizukuBridge.runEnvironmentProbe()
+                ShizukuBridge.refreshLaunchableApps()
+                val full = DebugLog.buildFullReport()
+                runOnUiThread {
+                    binding.txtDebugLog.text = full
+                    Toast.makeText(
+                        this@MainActivity,
+                        if (report.startsWith("Device:")) "Shizuku probe updated" else report,
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
         }
 
         binding.btnCopyDebug.setOnClickListener {
@@ -356,15 +399,44 @@ class MainActivity : AppCompatActivity() {
                 ShizukuBridge.syncRemoteDebugLogs()
                 val report = DebugLog.buildFullReport()
                 runOnUiThread {
-                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                    cm.setPrimaryClip(ClipData.newPlainText("AD-Mirror Debug Log", report))
-                    Toast.makeText(this@MainActivity, "Copied debug log (${report.length} chars)", Toast.LENGTH_SHORT).show()
+                    copyToClipboard("AD-Mirror Debug Log", report)
                 }
             }
         }
 
         binding.btnClearDebug.setOnClickListener {
-            lifecycleScope.launch(Dispatchers.IO) { ShizukuBridge.clearAllDebugLogs() }
+            lifecycleScope.launch(Dispatchers.IO) {
+                ShizukuBridge.clearAllDebugLogs()
+                runOnUiThread {
+                    binding.txtDebugLog.text = "(cleared — tap Probe to re-run device probe)"
+                    Toast.makeText(this@MainActivity, "Debug logs cleared", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+
+    private fun simpleSelectListener(onSelect: (Int) -> Unit) = object : AdapterView.OnItemSelectedListener {
+        override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+            if (!suppressListeners) onSelect(position)
+        }
+        override fun onNothingSelected(parent: AdapterView<*>?) {}
+    }
+
+    private fun numberWatcher(range: IntRange, onValid: (Int) -> Unit) = object : TextWatcher {
+        override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+        override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+        override fun afterTextChanged(s: Editable?) {
+            if (suppressListeners) return
+            val v = s?.toString()?.toIntOrNull() ?: return
+            if (v in range) onValid(v)
+        }
+    }
+
+    private fun notifyControlUpdated() {
+        if (MirrorStateHolder.current().serverRunning) {
+            startService(Intent(this, MirrorForegroundService::class.java).apply {
+                action = MirrorForegroundService.ACTION_UPDATE_CONTROL
+            })
         }
     }
 
@@ -433,10 +505,11 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun copyToClipboard(url: String) {
+    private fun copyToClipboard(label: String, text: String) {
+        val clean = text.replace("\u0000", "")
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        cm.setPrimaryClip(ClipData.newPlainText("AD-Mirror URL", url))
-        Toast.makeText(this, "Copied $url", Toast.LENGTH_SHORT).show()
+        cm.setPrimaryClip(ClipData.newPlainText(label, clean))
+        Toast.makeText(this, "Copied $label (${clean.length} chars)", Toast.LENGTH_SHORT).show()
     }
 
     private fun observeState() {
@@ -447,7 +520,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 launch {
                     DebugLog.logText.collect { text ->
-                        binding.txtDebugLog.text = text.ifBlank { "Waiting for Shizuku probe..." }
+                        binding.txtDebugLog.text = text.ifBlank { "(empty — tap Probe to run device probe)" }
                     }
                 }
             }
@@ -488,10 +561,13 @@ class MainActivity : AppCompatActivity() {
             )
 
             binding.txtClientCount.text = "${state.activeClients} client${if (state.activeClients == 1) "" else "s"}"
+            val vdTag = if (state.videoSettings.displayMode == DisplayMode.CUSTOM_VIRTUAL && state.activeDisplayId > 0) {
+                " [VD #${state.activeDisplayId}]"
+            } else ""
             val streamTag = when {
                 !state.serverRunning -> "Stopped"
-                state.audioStreaming && state.videoStreaming -> "Audio + Video (${state.activeVideoWidth}x${state.activeVideoHeight})"
-                state.videoStreaming -> "Video Only (${state.activeVideoWidth}x${state.activeVideoHeight})"
+                state.audioStreaming && state.videoStreaming -> "Audio + Video (${state.activeVideoWidth}x${state.activeVideoHeight}$vdTag)"
+                state.videoStreaming -> "Video Only (${state.activeVideoWidth}x${state.activeVideoHeight}$vdTag)"
                 state.audioStreaming -> "Audio Only (${state.audioQuality.displayName})"
                 else -> state.statusMessage
             }
@@ -513,57 +589,77 @@ class MainActivity : AppCompatActivity() {
             // Audio settings
             binding.switchAudioDefault.isChecked = state.audioEnabled
             val aqIdx = AudioQualityPreset.entries.indexOf(state.audioQuality).coerceAtLeast(0)
-            if (binding.spinnerAudioQuality.selectedItemPosition != aqIdx) {
-                binding.spinnerAudioQuality.setSelection(aqIdx, false)
-            }
+            if (binding.spinnerAudioQuality.selectedItemPosition != aqIdx) binding.spinnerAudioQuality.setSelection(aqIdx, false)
             val abIdx = AudioBufferPreset.entries.indexOf(state.audioBuffer).coerceAtLeast(0)
-            if (binding.spinnerAudioBuffer.selectedItemPosition != abIdx) {
-                binding.spinnerAudioBuffer.setSelection(abIdx, false)
-            }
+            if (binding.spinnerAudioBuffer.selectedItemPosition != abIdx) binding.spinnerAudioBuffer.setSelection(abIdx, false)
             val amIdx = AudioCaptureMode.entries.indexOf(state.audioMode).coerceAtLeast(0)
-            if (binding.spinnerAudioMode.selectedItemPosition != amIdx) {
-                binding.spinnerAudioMode.setSelection(amIdx, false)
-            }
+            if (binding.spinnerAudioMode.selectedItemPosition != amIdx) binding.spinnerAudioMode.setSelection(amIdx, false)
 
-            // Video & control settings
+            // Video & Virtual Display settings
             val vs = state.videoSettings
             binding.switchVideoDefault.isChecked = vs.enabled
+
+            val dmIdx = DisplayMode.entries.indexOf(vs.displayMode).coerceAtLeast(0)
+            if (binding.spinnerDisplayMode.selectedItemPosition != dmIdx) binding.spinnerDisplayMode.setSelection(dmIdx, false)
+
+            val isCustomVd = vs.displayMode == DisplayMode.CUSTOM_VIRTUAL
+            binding.virtualDisplaySection.visibility = if (isCustomVd) View.VISIBLE else View.GONE
+            binding.mirrorResSection.visibility = if (isCustomVd) View.GONE else View.VISIBLE
+            binding.switchAutoRotate.visibility = if (isCustomVd) View.GONE else View.VISIBLE
+
+            val vdpIdx = VirtualDisplayPreset.entries.indexOf(vs.virtualDisplayPreset).coerceAtLeast(0)
+            if (binding.spinnerVdPreset.selectedItemPosition != vdpIdx) binding.spinnerVdPreset.setSelection(vdpIdx, false)
+            binding.vdCustomInputsRow.visibility =
+                if (vs.virtualDisplayPreset == VirtualDisplayPreset.CUSTOM) View.VISIBLE else View.GONE
+
+            if (!binding.editVdWidth.hasFocus() && binding.editVdWidth.text.toString() != vs.virtualWidth.toString()) {
+                binding.editVdWidth.setText(vs.virtualWidth.toString())
+            }
+            if (!binding.editVdHeight.hasFocus() && binding.editVdHeight.text.toString() != vs.virtualHeight.toString()) {
+                binding.editVdHeight.setText(vs.virtualHeight.toString())
+            }
+            if (!binding.editVdDpi.hasFocus() && binding.editVdDpi.text.toString() != vs.virtualDpi.toString()) {
+                binding.editVdDpi.setText(vs.virtualDpi.toString())
+            }
+
+            // Launchable apps list
+            if (displayedApps != state.launchableApps) {
+                displayedApps = state.launchableApps
+                val labels = if (displayedApps.isEmpty()) listOf("(Loading installed apps...)") else displayedApps.map { it.label }
+                binding.spinnerLaunchApp.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, labels)
+            }
+            val appIdx = displayedApps.indexOfFirst { it.component == state.selectedLaunchApp }
+            if (appIdx >= 0 && binding.spinnerLaunchApp.selectedItemPosition != appIdx) {
+                binding.spinnerLaunchApp.setSelection(appIdx, false)
+            }
+            binding.switchAutoLaunchApp.isChecked = state.autoLaunchApp
 
             if (displayedCodecs != state.availableCodecs) {
                 displayedCodecs = state.availableCodecs
                 binding.spinnerCodec.adapter = ArrayAdapter(
-                    this,
-                    android.R.layout.simple_spinner_dropdown_item,
+                    this, android.R.layout.simple_spinner_dropdown_item,
                     displayedCodecs.map { it.displayName }
                 )
             }
             val codecIdx = displayedCodecs.indexOf(vs.codec).coerceAtLeast(0)
-            if (binding.spinnerCodec.selectedItemPosition != codecIdx) {
-                binding.spinnerCodec.setSelection(codecIdx, false)
-            }
+            if (binding.spinnerCodec.selectedItemPosition != codecIdx) binding.spinnerCodec.setSelection(codecIdx, false)
 
             val resIdx = ResolutionPreset.entries.indexOf(vs.resolutionPreset).coerceAtLeast(0)
-            if (binding.spinnerResolution.selectedItemPosition != resIdx) {
-                binding.spinnerResolution.setSelection(resIdx, false)
-            }
-            binding.editCustomMaxDim.visibility =
-                if (vs.resolutionPreset == ResolutionPreset.CUSTOM) View.VISIBLE else View.GONE
-            if (binding.editCustomMaxDim.text.toString() != vs.customMaxDimension.toString() && !binding.editCustomMaxDim.hasFocus()) {
+            if (binding.spinnerResolution.selectedItemPosition != resIdx) binding.spinnerResolution.setSelection(resIdx, false)
+            binding.editCustomMaxDim.visibility = if (vs.resolutionPreset == ResolutionPreset.CUSTOM) View.VISIBLE else View.GONE
+            if (!binding.editCustomMaxDim.hasFocus() && binding.editCustomMaxDim.text.toString() != vs.customMaxDimension.toString()) {
                 binding.editCustomMaxDim.setText(vs.customMaxDimension.toString())
             }
 
-            val bitrateProg = (vs.bitrateMbps - 1).coerceIn(0, 19)
-            if (binding.seekBitrate.progress != bitrateProg) {
-                binding.seekBitrate.progress = bitrateProg
-            }
+            val bitrateProg = (vs.bitrateMbps - 1).coerceIn(0, 39)
+            if (binding.seekBitrate.progress != bitrateProg) binding.seekBitrate.progress = bitrateProg
             binding.txtBitrateLabel.text = "${vs.bitrateMbps} Mbps"
 
             val fpsIdx = fpsOptions.indexOf(vs.fps).coerceAtLeast(0)
-            if (binding.spinnerFps.selectedItemPosition != fpsIdx) {
-                binding.spinnerFps.setSelection(fpsIdx, false)
-            }
+            if (binding.spinnerFps.selectedItemPosition != fpsIdx) binding.spinnerFps.setSelection(fpsIdx, false)
 
             binding.switchInteractiveControl.isChecked = state.interactiveControlEnabled
+            binding.switchGamepad.isChecked = state.gamepadEnabled
             binding.switchAutoRotate.isChecked = state.autoRotateVideo
         } finally {
             suppressListeners = false

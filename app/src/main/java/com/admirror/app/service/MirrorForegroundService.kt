@@ -22,6 +22,7 @@ import androidx.core.app.NotificationCompat
 import com.admirror.app.R
 import com.admirror.app.model.AudioQualityPreset
 import com.admirror.app.model.DebugLog
+import com.admirror.app.model.DisplayMode
 import com.admirror.app.model.MirrorStateHolder
 import com.admirror.app.model.SettingsStore
 import com.admirror.app.model.VideoSettings
@@ -49,9 +50,11 @@ class MirrorForegroundService : Service() {
         const val ACTION_UPDATE_VIDEO = "com.admirror.app.action.UPDATE_VIDEO"
         const val ACTION_UPDATE_AUDIO = "com.admirror.app.action.UPDATE_AUDIO"
         const val ACTION_UPDATE_CONTROL = "com.admirror.app.action.UPDATE_CONTROL"
+        const val ACTION_LAUNCH_APP = "com.admirror.app.action.LAUNCH_APP"
         const val ACTION_MEDIA_PROJECTION_GRANT = "com.admirror.app.action.MEDIA_PROJECTION_GRANT"
 
         const val EXTRA_HTTPS_ENABLED = "extra_https_enabled"
+        const val EXTRA_COMPONENT_NAME = "extra_component_name"
         const val EXTRA_MP_RESULT_CODE = "extra_mp_result_code"
         const val EXTRA_MP_RESULT_DATA = "extra_mp_result_data"
 
@@ -98,7 +101,7 @@ class MirrorForegroundService : Service() {
         override fun onDisplayChanged(displayId: Int) {
             if (displayId != Display.DEFAULT_DISPLAY) return
             val state = MirrorStateHolder.current()
-            if (!state.videoStreaming || !state.autoRotateVideo) return
+            if (!state.videoStreaming || !state.autoRotateVideo || state.videoSettings.displayMode == DisplayMode.CUSTOM_VIRTUAL) return
             val rot = displayManager?.getDisplay(Display.DEFAULT_DISPLAY)?.rotation ?: return
             if (lastDisplayRotation != -1 && rot != lastDisplayRotation) {
                 lastDisplayRotation = rot
@@ -152,6 +155,16 @@ class MirrorForegroundService : Service() {
             }
             ACTION_UPDATE_CONTROL -> {
                 server?.broadcastState()
+                return START_STICKY
+            }
+            ACTION_LAUNCH_APP -> {
+                val comp = intent.getStringExtra(EXTRA_COMPONENT_NAME)
+                if (!comp.isNullOrBlank()) {
+                    inputExecutor.execute {
+                        val targetDisplay = MirrorStateHolder.current().activeDisplayId
+                        ShizukuBridge.launchApp(comp, targetDisplay)
+                    }
+                }
                 return START_STICKY
             }
             ACTION_MEDIA_PROJECTION_GRANT -> {
@@ -233,6 +246,22 @@ class MirrorForegroundService : Service() {
                     inputExecutor.execute {
                         try { ShizukuBridge.getService()?.injectText(text) } catch (_: Throwable) {}
                     }
+                },
+                onGamepadInput = { lx, ly, rx, ry, l2, r2, b, h ->
+                    inputExecutor.execute {
+                        try { ShizukuBridge.getService()?.sendGamepadState(lx, ly, rx, ry, l2, r2, b, h) } catch (_: Throwable) {}
+                    }
+                },
+                onGamepadDisconnect = {
+                    inputExecutor.execute {
+                        try { ShizukuBridge.getService()?.disconnectGamepad() } catch (_: Throwable) {}
+                    }
+                },
+                onLaunchAppCommand = { comp ->
+                    inputExecutor.execute {
+                        val displayId = MirrorStateHolder.current().activeDisplayId
+                        ShizukuBridge.launchApp(comp, displayId)
+                    }
                 }
             )
             server = srv
@@ -272,6 +301,9 @@ class MirrorForegroundService : Service() {
                 startVideoCapture(cur.videoSettings)
             }
         } else if (count == 0) {
+            inputExecutor.execute {
+                try { ShizukuBridge.getService()?.disconnectGamepad() } catch (_: Throwable) {}
+            }
             stopVideoCapture()
             stopAudioCapture()
             releaseActiveLocks()
@@ -539,8 +571,10 @@ class MirrorForegroundService : Service() {
         val nativeW = displayInfo?.getOrNull(0) ?: resources.displayMetrics.widthPixels
         val nativeH = displayInfo?.getOrNull(1) ?: resources.displayMetrics.heightPixels
         lastDisplayRotation = displayInfo?.getOrNull(2) ?: (displayManager?.getDisplay(Display.DEFAULT_DISPLAY)?.rotation ?: 0)
+        val isCustomVd = settings.displayMode == DisplayMode.CUSTOM_VIRTUAL
+        val (_, _, vdDpi) = settings.resolveVirtualDisplayConfig()
         val (targetW, targetH) = settings.resolveTargetSize(nativeW, nativeH)
-        val bitrateBps = settings.bitrateMbps.coerceIn(1, 20) * 1_000_000
+        val bitrateBps = settings.bitrateMbps.coerceIn(1, 40) * 1_000_000
         val fps = settings.fps.coerceIn(15, 120)
 
         activeCodecWireId = settings.codec.wireId
@@ -554,8 +588,8 @@ class MirrorForegroundService : Service() {
                 val readFd = pipe[0]
                 val writeFd = pipe[1]
                 val started = try {
-                    DebugLog.log("Video", "Starting Shizuku video (${settings.codec.id} ${targetW}x${targetH}@${fps}fps ${settings.bitrateMbps}Mbps)")
-                    userService.startVideo(writeFd, settings.codec.mimeType, targetW, targetH, bitrateBps, fps)
+                    DebugLog.log("Video", "Starting Shizuku video (${settings.codec.id} ${targetW}x${targetH}@${fps}fps ${settings.bitrateMbps}Mbps mode=${settings.displayMode.id})")
+                    userService.startVideo(writeFd, settings.codec.mimeType, targetW, targetH, bitrateBps, fps, isCustomVd, vdDpi)
                 } catch (t: Throwable) {
                     DebugLog.error("Video", "Shizuku startVideo threw", t)
                     false
@@ -566,6 +600,7 @@ class MirrorForegroundService : Service() {
 
                 if (started) {
                     val vidDiag = try { userService.lastError } catch (_: Throwable) { "" }
+                    val displayId = try { userService.activeVideoDisplayId } catch (_: Throwable) { 0 }
                     videoReadFd = readFd
                     videoReading.set(true)
                     MirrorStateHolder.update {
@@ -573,6 +608,7 @@ class MirrorForegroundService : Service() {
                             videoStreaming = true,
                             activeVideoWidth = targetW,
                             activeVideoHeight = targetH,
+                            activeDisplayId = displayId,
                             needsMediaProjectionFallback = false,
                             diagnosticInfo = listOf(it.diagnosticInfo, vidDiag)
                                 .filter { s -> s.isNotBlank() }
@@ -580,6 +616,16 @@ class MirrorForegroundService : Service() {
                                 .takeLast(2)
                                 .joinToString(" • ")
                         )
+                    }
+                    // Auto-launch selected app into custom virtual display if configured
+                    val curState = MirrorStateHolder.current()
+                    if (isCustomVd && displayId > 0 && curState.autoLaunchApp && curState.selectedLaunchApp.isNotBlank()) {
+                        val comp = curState.selectedLaunchApp
+                        mainHandler.postDelayed({
+                            inputExecutor.execute {
+                                ShizukuBridge.launchApp(comp, displayId)
+                            }
+                        }, 350L)
                     }
                     videoReadThread = Thread({
                         val dis = DataInputStream(ParcelFileDescriptor.AutoCloseInputStream(readFd))
@@ -672,7 +718,7 @@ class MirrorForegroundService : Service() {
         videoReadThread = null
         cachedVideoConfigPacket = null
         MirrorStateHolder.update {
-            it.copy(videoStreaming = false, activeVideoWidth = 0, activeVideoHeight = 0)
+            it.copy(videoStreaming = false, activeVideoWidth = 0, activeVideoHeight = 0, activeDisplayId = 0)
         }
     }
 
@@ -762,6 +808,7 @@ class MirrorForegroundService : Service() {
 
     override fun onDestroy() {
         try { displayManager?.unregisterDisplayListener(displayListener) } catch (_: Throwable) {}
+        try { ShizukuBridge.getService()?.disconnectGamepad() } catch (_: Throwable) {}
         inputExecutor.shutdownNow()
         stopVideoCapture()
         stopAudioCapture()

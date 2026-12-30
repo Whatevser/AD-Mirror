@@ -62,6 +62,7 @@ object DebugLog {
     @Synchronized
     fun clear() {
         lines.clear()
+        shizukuProbeReport = ""
         remoteUserServiceLogs = ""
         publish()
     }

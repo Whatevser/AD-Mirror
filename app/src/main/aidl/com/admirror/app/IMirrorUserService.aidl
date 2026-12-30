@@ -21,7 +21,9 @@ interface IMirrorUserService {
         int width,
         int height,
         int bitrateBps,
-        int fps
+        int fps,
+        boolean createNewDisplay,
+        int virtualDpi
     ) = 3;
     void stopVideo() = 4;
     void requestKeyFrame() = 5;
@@ -41,4 +43,17 @@ interface IMirrorUserService {
     boolean injectScroll(float normX, float normY, float hScroll, float vScroll) = 15;
     boolean injectKey(int keyCode, int metaState) = 16;
     boolean injectText(String text) = 17;
+
+    int getActiveVideoDisplayId() = 18;
+    String[] listLaunchableApps() = 19;
+    boolean launchAppOnDisplay(String componentName, int displayId) = 20;
+
+    boolean sendGamepadState(
+        float lx, float ly,
+        float rx, float ry,
+        float l2, float r2,
+        int buttonsMask,
+        int hat
+    ) = 21;
+    void disconnectGamepad() = 22;
 }

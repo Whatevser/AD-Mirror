@@ -7,6 +7,7 @@ import com.admirror.app.model.DebugLog
 import com.admirror.app.model.MirrorStateHolder
 import com.admirror.app.model.ShizukuStatus
 import com.admirror.app.shizuku.ShizukuBridge
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
@@ -40,7 +41,10 @@ class MirrorServer(
     private val onTouchInput: (action: Int, nx: Float, ny: Float) -> Unit,
     private val onScrollInput: (nx: Float, ny: Float, dx: Float, dy: Float) -> Unit,
     private val onKeyInput: (keyCode: Int, metaState: Int) -> Unit,
-    private val onTextInput: (text: String) -> Unit
+    private val onTextInput: (text: String) -> Unit,
+    private val onGamepadInput: (lx: Float, ly: Float, rx: Float, ry: Float, l2: Float, r2: Float, buttons: Int, hat: Int) -> Unit,
+    private val onGamepadDisconnect: () -> Unit,
+    private val onLaunchAppCommand: (component: String) -> Unit
 ) {
 
     companion object {
@@ -226,6 +230,20 @@ class MirrorServer(
                     val text = DebugLog.buildFullReport().toByteArray(Charsets.UTF_8)
                     sendHttp(output, 200, "text/plain; charset=utf-8", text, method == "HEAD")
                 }
+                "/api/apps" -> {
+                    var apps = MirrorStateHolder.current().launchableApps
+                    if (apps.isEmpty()) {
+                        apps = ShizukuBridge.refreshLaunchableApps()
+                    }
+                    val arr = JSONArray()
+                    for (a in apps) {
+                        arr.put(JSONObject().apply {
+                            put("label", a.label)
+                            put("component", a.component)
+                        })
+                    }
+                    sendHttp(output, 200, "application/json; charset=utf-8", arr.toString().toByteArray(Charsets.UTF_8), method == "HEAD")
+                }
                 "/cert.pem" -> {
                     if (currentCertPem.isNotEmpty()) {
                         sendHttp(output, 200, "application/x-pem-file", currentCertPem.toByteArray(Charsets.UTF_8), method == "HEAD")
@@ -395,8 +413,16 @@ class MirrorServer(
             put("video", JSONObject().apply {
                 put("enabled", s.videoSettings.enabled)
                 put("streaming", s.videoStreaming)
+                put("displayMode", s.videoSettings.displayMode.id)
+                put("displayModeLabel", s.videoSettings.displayMode.displayName)
+                put("displayId", s.activeDisplayId)
                 put("codec", s.videoSettings.codec.displayName)
-                put("resolution", s.videoSettings.resolutionPreset.displayName)
+                put("resolution", if (s.videoSettings.displayMode.id == "custom_virtual") {
+                    val (vw, vh, _) = s.videoSettings.resolveVirtualDisplayConfig()
+                    "${vw}×${vh}"
+                } else {
+                    s.videoSettings.resolutionPreset.displayName
+                })
                 put("width", s.activeVideoWidth)
                 put("height", s.activeVideoHeight)
                 put("bitrateMbps", s.videoSettings.bitrateMbps)
@@ -404,6 +430,7 @@ class MirrorServer(
             })
             put("control", JSONObject().apply {
                 put("enabled", s.interactiveControlEnabled)
+                put("gamepadEnabled", s.gamepadEnabled)
                 put("autoRotate", s.autoRotateVideo)
             })
             put("server", JSONObject().apply {
@@ -471,6 +498,25 @@ class MirrorServer(
                         onTextInput(str)
                     }
                 }
+                "gamepad" -> {
+                    if (!MirrorStateHolder.current().gamepadEnabled) return
+                    val lx = json.optDouble("lx", 0.0).toFloat()
+                    val ly = json.optDouble("ly", 0.0).toFloat()
+                    val rx = json.optDouble("rx", 0.0).toFloat()
+                    val ry = json.optDouble("ry", 0.0).toFloat()
+                    val l2 = json.optDouble("l2", 0.0).toFloat()
+                    val r2 = json.optDouble("r2", 0.0).toFloat()
+                    val b = json.optInt("b", 0)
+                    val h = json.optInt("h", 0)
+                    onGamepadInput(lx, ly, rx, ry, l2, r2, b, h)
+                }
+                "gamepad_disconnect" -> {
+                    onGamepadDisconnect()
+                }
+                "launch_app" -> {
+                    val comp = json.optString("component", "")
+                    if (comp.isNotBlank()) onLaunchAppCommand(comp)
+                }
             }
         } catch (t: Throwable) {
             Log.w(TAG, "Malformed client message: ${t.message}")
@@ -486,7 +532,7 @@ class MirrorServer(
         var supportsOpus: Boolean = true
 
         private val open = AtomicBoolean(true)
-        private val sendQueue = LinkedBlockingQueue<OutboundFrame>(64)
+        private val sendQueue = LinkedBlockingQueue<OutboundFrame>(128)
 
         private val writerThread = Thread({
             try {

@@ -3,6 +3,36 @@ package com.admirror.app.model
 import android.media.MediaCodecList
 import android.media.MediaFormat
 
+enum class DisplayMode(val id: String, val displayName: String) {
+    MIRROR_MAIN("mirror_main", "Mirror Main Phone Screen"),
+    CUSTOM_VIRTUAL("custom_virtual", "Custom Virtual Display (16:9 / Gaming)");
+
+    companion object {
+        fun fromId(id: String?): DisplayMode {
+            return entries.firstOrNull { it.id.equals(id, ignoreCase = true) } ?: MIRROR_MAIN
+        }
+    }
+}
+
+enum class VirtualDisplayPreset(
+    val id: String,
+    val displayName: String,
+    val width: Int,
+    val height: Int,
+    val dpi: Int
+) {
+    HD_720("720p_16_9", "1280×720 (720p 16:9, 240 dpi)", 1280, 720, 240),
+    FHD_1080("1080p_16_9", "1920×1080 (1080p 16:9, 320 dpi)", 1920, 1080, 320),
+    QHD_1440("1440p_16_9", "2560×1440 (1440p 16:9, 400 dpi)", 2560, 1440, 400),
+    CUSTOM("custom", "Custom Width × Height × DPI", 1920, 1080, 320);
+
+    companion object {
+        fun fromId(id: String?): VirtualDisplayPreset {
+            return entries.firstOrNull { it.id.equals(id, ignoreCase = true) } ?: FHD_1080
+        }
+    }
+}
+
 enum class VideoCodec(
     val id: String,
     val wireId: Byte,
@@ -44,14 +74,38 @@ enum class ResolutionPreset(
 }
 
 data class VideoSettings(
-    val enabled: Boolean = false, // OFF by default for zero CPU/battery overhead
+    val enabled: Boolean = false,
+    val displayMode: DisplayMode = DisplayMode.MIRROR_MAIN,
+    val virtualDisplayPreset: VirtualDisplayPreset = VirtualDisplayPreset.FHD_1080,
+    val virtualWidth: Int = 1920,
+    val virtualHeight: Int = 1080,
+    val virtualDpi: Int = 320,
     val codec: VideoCodec = VideoCodec.H264,
     val resolutionPreset: ResolutionPreset = ResolutionPreset.P720,
     val customMaxDimension: Int = 1280,
     val bitrateMbps: Int = 4,
     val fps: Int = 30
 ) {
+    fun resolveVirtualDisplayConfig(): Triple<Int, Int, Int> {
+        val (w, h, dpi) = if (virtualDisplayPreset == VirtualDisplayPreset.CUSTOM) {
+            Triple(
+                virtualWidth.coerceIn(480, 3840),
+                virtualHeight.coerceIn(320, 2160),
+                virtualDpi.coerceIn(120, 640)
+            )
+        } else {
+            Triple(virtualDisplayPreset.width, virtualDisplayPreset.height, virtualDisplayPreset.dpi)
+        }
+        val alignedW = (w and 0xFFFFFFF0.toInt()).coerceAtLeast(320)
+        val alignedH = (h and 0xFFFFFFF0.toInt()).coerceAtLeast(256)
+        return Triple(alignedW, alignedH, dpi)
+    }
+
     fun resolveTargetSize(nativeWidth: Int, nativeHeight: Int): Pair<Int, Int> {
+        if (displayMode == DisplayMode.CUSTOM_VIRTUAL) {
+            val (vw, vh, _) = resolveVirtualDisplayConfig()
+            return vw to vh
+        }
         val srcW = nativeWidth.coerceAtLeast(320)
         val srcH = nativeHeight.coerceAtLeast(320)
         val maxDim = when (resolutionPreset) {
@@ -67,7 +121,6 @@ data class VideoSettings(
             (srcW * scale).toInt() to (srcH * scale).toInt()
         }
 
-        // Round down to nearest multiple of 16 for broad hardware MediaCodec compatibility
         val alignedW = (rawW and 0xFFFFFFF0.toInt()).coerceAtLeast(256)
         val alignedH = (rawH and 0xFFFFFFF0.toInt()).coerceAtLeast(256)
         return alignedW to alignedH
@@ -92,13 +145,11 @@ object HardwareCodecDetector {
             supportedMimes.contains(codec.mimeType.lowercase())
         }
 
-        // Safe fallback (e.g. virtual/emulator environment without HW flag)
         return result.ifEmpty { listOf(VideoCodec.H264) }
     }
 
     fun findHardwareEncoderName(mimeType: String): String? {
         val codecList = MediaCodecList(MediaCodecList.REGULAR_CODECS)
-        // Prefer non-alias hardware-accelerated encoder
         val preferred = codecList.codecInfos.firstOrNull { info ->
             info.isEncoder &&
                 info.isHardwareAccelerated &&

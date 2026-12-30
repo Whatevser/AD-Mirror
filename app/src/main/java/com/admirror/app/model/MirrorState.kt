@@ -23,6 +23,11 @@ enum class AudioCaptureMode(val code: Int, val displayName: String) {
     }
 }
 
+data class LaunchableApp(
+    val label: String,
+    val component: String
+)
+
 data class MirrorUiState(
     val shizukuStatus: ShizukuStatus = ShizukuStatus.NOT_RUNNING,
     val serverRunning: Boolean = false,
@@ -39,10 +44,15 @@ data class MirrorUiState(
     val videoStreaming: Boolean = false,
     val activeVideoWidth: Int = 0,
     val activeVideoHeight: Int = 0,
+    val activeDisplayId: Int = 0,
     val dozeWhitelisted: Boolean = false,
     val availableCodecs: List<VideoCodec> = listOf(VideoCodec.H264),
     val videoSettings: VideoSettings = VideoSettings(),
+    val launchableApps: List<LaunchableApp> = emptyList(),
+    val selectedLaunchApp: String = "",
+    val autoLaunchApp: Boolean = false,
     val interactiveControlEnabled: Boolean = true,
+    val gamepadEnabled: Boolean = true,
     val autoRotateVideo: Boolean = true,
     val statusMessage: String = "Idle",
     val diagnosticInfo: String = "",
