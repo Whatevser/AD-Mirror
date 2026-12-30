@@ -14,8 +14,8 @@ enum class ShizukuStatus {
 
 enum class AudioCaptureMode(val code: Int, val displayName: String) {
     AUTO(0, "Auto (AudioPolicy -> Submix)"),
-    AUDIOPOLICY_KEEP_SPEAKER(1, "AudioPolicy (Keep Phone Audio)"),
-    AUDIOPOLICY_MUTE_PHONE(2, "AudioPolicy (Mute Phone)"),
+    AUDIOPOLICY_KEEP_SPEAKER(1, "Keep Phone Audio (AudioPolicy)"),
+    AUDIOPOLICY_MUTE_PHONE(2, "Mute Phone (AudioPolicy)"),
     REMOTE_SUBMIX(3, "REMOTE_SUBMIX (scrcpy output)");
 
     companion object {
@@ -31,7 +31,10 @@ data class MirrorUiState(
     val httpPort: Int = 8080,
     val httpsPort: Int = 8443,
     val activeClients: Int = 0,
+    val audioEnabled: Boolean = true,
     val audioStreaming: Boolean = false,
+    val audioQuality: AudioQualityPreset = AudioQualityPreset.PCM_48K_16B_STEREO,
+    val audioBuffer: AudioBufferPreset = AudioBufferPreset.BALANCED,
     val audioMode: AudioCaptureMode = AudioCaptureMode.AUTO,
     val videoStreaming: Boolean = false,
     val activeVideoWidth: Int = 0,
@@ -39,6 +42,8 @@ data class MirrorUiState(
     val dozeWhitelisted: Boolean = false,
     val availableCodecs: List<VideoCodec> = listOf(VideoCodec.H264),
     val videoSettings: VideoSettings = VideoSettings(),
+    val interactiveControlEnabled: Boolean = true,
+    val autoRotateVideo: Boolean = true,
     val statusMessage: String = "Idle",
     val diagnosticInfo: String = "",
     val needsMediaProjectionFallback: Boolean = false

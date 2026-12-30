@@ -31,13 +31,17 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import com.admirror.app.R
 import com.admirror.app.databinding.ActivityMainBinding
+import com.admirror.app.model.AudioBufferPreset
 import com.admirror.app.model.AudioCaptureMode
+import com.admirror.app.model.AudioQualityPreset
 import com.admirror.app.model.DebugLog
 import com.admirror.app.model.MirrorStateHolder
 import com.admirror.app.model.MirrorUiState
 import com.admirror.app.model.ResolutionPreset
+import com.admirror.app.model.SettingsStore
 import com.admirror.app.model.ShizukuStatus
 import com.admirror.app.model.VideoCodec
+import com.admirror.app.model.VideoSettings
 import com.admirror.app.server.NetworkUtils
 import com.admirror.app.service.MirrorForegroundService
 import com.admirror.app.shizuku.ShizukuBridge
@@ -77,6 +81,8 @@ class MainActivity : AppCompatActivity() {
 
         applySystemBarInsets()
         ShizukuBridge.init(this)
+        // Load persisted settings AFTER ShizukuBridge.init populates availableCodecs
+        SettingsStore.loadIntoState(this)
         refreshLanIpAndDoze()
         requestNotificationPermissionIfNeeded()
         setupStaticSpinners()
@@ -132,21 +138,30 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setupStaticSpinners() {
-        val resLabels = ResolutionPreset.entries.map { it.displayName }
-        binding.spinnerResolution.adapter = ArrayAdapter(
+        binding.spinnerAudioQuality.adapter = ArrayAdapter(
             this,
             android.R.layout.simple_spinner_dropdown_item,
-            resLabels
+            AudioQualityPreset.entries.map { it.displayName }
         )
-        binding.spinnerFps.adapter = ArrayAdapter(
+        binding.spinnerAudioBuffer.adapter = ArrayAdapter(
             this,
             android.R.layout.simple_spinner_dropdown_item,
-            fpsOptions.map { "$it fps" }
+            AudioBufferPreset.entries.map { it.displayName }
         )
         binding.spinnerAudioMode.adapter = ArrayAdapter(
             this,
             android.R.layout.simple_spinner_dropdown_item,
             AudioCaptureMode.entries.map { it.displayName }
+        )
+        binding.spinnerResolution.adapter = ArrayAdapter(
+            this,
+            android.R.layout.simple_spinner_dropdown_item,
+            ResolutionPreset.entries.map { it.displayName }
+        )
+        binding.spinnerFps.adapter = ArrayAdapter(
+            this,
+            android.R.layout.simple_spinner_dropdown_item,
+            fpsOptions.map { "$it fps" }
         )
     }
 
@@ -158,18 +173,19 @@ class MainActivity : AppCompatActivity() {
         binding.btnToggleServer.setOnClickListener {
             val running = MirrorStateHolder.current().serverRunning
             if (running) {
-                val stopIntent = Intent(this, MirrorForegroundService::class.java).apply {
+                startService(Intent(this, MirrorForegroundService::class.java).apply {
                     action = MirrorForegroundService.ACTION_STOP
-                }
-                startService(stopIntent)
+                })
             } else {
                 if (MirrorStateHolder.current().shizukuStatus != ShizukuStatus.READY) {
                     ShizukuBridge.refreshStatus()
                 }
-                val startIntent = Intent(this, MirrorForegroundService::class.java).apply {
-                    action = MirrorForegroundService.ACTION_START
-                }
-                ContextCompat.startForegroundService(this, startIntent)
+                ContextCompat.startForegroundService(
+                    this,
+                    Intent(this, MirrorForegroundService::class.java).apply {
+                        action = MirrorForegroundService.ACTION_START
+                    }
+                )
             }
         }
 
@@ -179,29 +195,57 @@ class MainActivity : AppCompatActivity() {
         binding.switchHttps.setOnCheckedChangeListener { _, isChecked ->
             if (suppressListeners) return@setOnCheckedChangeListener
             MirrorStateHolder.update { it.copy(httpsEnabled = isChecked) }
+            SettingsStore.saveFromState(this)
             if (MirrorStateHolder.current().serverRunning) {
-                val intent = Intent(this, MirrorForegroundService::class.java).apply {
+                startService(Intent(this, MirrorForegroundService::class.java).apply {
                     action = MirrorForegroundService.ACTION_TOGGLE_HTTPS
                     putExtra(MirrorForegroundService.EXTRA_HTTPS_ENABLED, isChecked)
-                }
-                startService(intent)
+                })
             }
         }
 
-        binding.switchDozeWhitelist.setOnCheckedChangeListener { _, isChecked ->
+        // Audio Settings
+        binding.switchAudioDefault.setOnCheckedChangeListener { _, isChecked ->
             if (suppressListeners) return@setOnCheckedChangeListener
-            toggleDozeWhitelist(isChecked)
+            updateAudioState { it.copy(audioEnabled = isChecked) }
         }
 
-        binding.btnOpenAppSettings.setOnClickListener {
-            openAppSettings()
+        binding.spinnerAudioQuality.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                if (suppressListeners) return
+                val preset = AudioQualityPreset.entries.getOrNull(position) ?: return
+                DebugLog.log("UI", "Audio quality -> ${preset.id}")
+                updateAudioState { it.copy(audioQuality = preset) }
+            }
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
         }
 
-        binding.btnMediaProjectionFallback.setOnClickListener {
-            val mgr = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-            mediaProjectionLauncher.launch(mgr.createScreenCaptureIntent())
+        binding.spinnerAudioBuffer.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                if (suppressListeners) return
+                val buf = AudioBufferPreset.entries.getOrNull(position) ?: return
+                MirrorStateHolder.update { it.copy(audioBuffer = buf) }
+                SettingsStore.saveFromState(this@MainActivity)
+                if (MirrorStateHolder.current().serverRunning) {
+                    startService(Intent(this@MainActivity, MirrorForegroundService::class.java).apply {
+                        action = MirrorForegroundService.ACTION_UPDATE_CONTROL
+                    })
+                }
+            }
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
         }
 
+        binding.spinnerAudioMode.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                if (suppressListeners) return
+                val mode = AudioCaptureMode.entries.getOrNull(position) ?: AudioCaptureMode.AUTO
+                DebugLog.log("UI", "Audio mode -> ${mode.name}")
+                updateAudioState { it.copy(audioMode = mode) }
+            }
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
+        }
+
+        // Video & Control Settings
         binding.switchVideoDefault.setOnCheckedChangeListener { _, isChecked ->
             if (suppressListeners) return@setOnCheckedChangeListener
             updateVideoSettings { it.copy(enabled = isChecked) }
@@ -261,32 +305,50 @@ class MainActivity : AppCompatActivity() {
             override fun onNothingSelected(parent: AdapterView<*>?) {}
         }
 
-        binding.spinnerAudioMode.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
-                if (suppressListeners) return
-                val mode = AudioCaptureMode.entries.getOrNull(position) ?: AudioCaptureMode.AUTO
-                MirrorStateHolder.update { it.copy(audioMode = mode) }
-                DebugLog.log("UI", "Audio mode changed to ${mode.name}")
-                if (MirrorStateHolder.current().serverRunning) {
-                    val intent = Intent(this@MainActivity, MirrorForegroundService::class.java).apply {
-                        action = MirrorForegroundService.ACTION_UPDATE_AUDIO_MODE
-                    }
-                    startService(intent)
-                }
+        binding.switchInteractiveControl.setOnCheckedChangeListener { _, isChecked ->
+            if (suppressListeners) return@setOnCheckedChangeListener
+            MirrorStateHolder.update { it.copy(interactiveControlEnabled = isChecked) }
+            SettingsStore.saveFromState(this)
+            if (MirrorStateHolder.current().serverRunning) {
+                startService(Intent(this, MirrorForegroundService::class.java).apply {
+                    action = MirrorForegroundService.ACTION_UPDATE_CONTROL
+                })
             }
-            override fun onNothingSelected(parent: AdapterView<*>?) {}
         }
 
-        binding.btnRefreshDebug.setOnClickListener {
-            lifecycleScope.launch(Dispatchers.IO) {
-                ShizukuBridge.syncRemoteDebugLogs()
+        binding.switchAutoRotate.setOnCheckedChangeListener { _, isChecked ->
+            if (suppressListeners) return@setOnCheckedChangeListener
+            MirrorStateHolder.update { it.copy(autoRotateVideo = isChecked) }
+            SettingsStore.saveFromState(this)
+            if (MirrorStateHolder.current().serverRunning) {
+                startService(Intent(this, MirrorForegroundService::class.java).apply {
+                    action = MirrorForegroundService.ACTION_UPDATE_CONTROL
+                })
             }
+        }
+
+        // Doze & MediaProjection
+        binding.switchDozeWhitelist.setOnCheckedChangeListener { _, isChecked ->
+            if (suppressListeners) return@setOnCheckedChangeListener
+            toggleDozeWhitelist(isChecked)
+        }
+
+        binding.btnOpenAppSettings.setOnClickListener {
+            openAppSettings()
+        }
+
+        binding.btnMediaProjectionFallback.setOnClickListener {
+            val mgr = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+            mediaProjectionLauncher.launch(mgr.createScreenCaptureIntent())
+        }
+
+        // Debug Console
+        binding.btnRefreshDebug.setOnClickListener {
+            lifecycleScope.launch(Dispatchers.IO) { ShizukuBridge.syncRemoteDebugLogs() }
         }
 
         binding.btnRunProbe.setOnClickListener {
-            lifecycleScope.launch(Dispatchers.IO) {
-                ShizukuBridge.runEnvironmentProbe()
-            }
+            lifecycleScope.launch(Dispatchers.IO) { ShizukuBridge.runEnvironmentProbe() }
         }
 
         binding.btnCopyDebug.setOnClickListener {
@@ -302,19 +364,27 @@ class MainActivity : AppCompatActivity() {
         }
 
         binding.btnClearDebug.setOnClickListener {
-            lifecycleScope.launch(Dispatchers.IO) {
-                ShizukuBridge.clearAllDebugLogs()
-            }
+            lifecycleScope.launch(Dispatchers.IO) { ShizukuBridge.clearAllDebugLogs() }
         }
     }
 
-    private fun updateVideoSettings(transform: (com.admirror.app.model.VideoSettings) -> com.admirror.app.model.VideoSettings) {
-        MirrorStateHolder.update { it.copy(videoSettings = transform(it.videoSettings)) }
+    private fun updateAudioState(transform: (MirrorUiState) -> MirrorUiState) {
+        MirrorStateHolder.update(transform)
+        SettingsStore.saveFromState(this)
         if (MirrorStateHolder.current().serverRunning) {
-            val intent = Intent(this, MirrorForegroundService::class.java).apply {
+            startService(Intent(this, MirrorForegroundService::class.java).apply {
+                action = MirrorForegroundService.ACTION_UPDATE_AUDIO
+            })
+        }
+    }
+
+    private fun updateVideoSettings(transform: (VideoSettings) -> VideoSettings) {
+        MirrorStateHolder.update { it.copy(videoSettings = transform(it.videoSettings)) }
+        SettingsStore.saveFromState(this)
+        if (MirrorStateHolder.current().serverRunning) {
+            startService(Intent(this, MirrorForegroundService::class.java).apply {
                 action = MirrorForegroundService.ACTION_UPDATE_VIDEO
-            }
-            startService(intent)
+            })
         }
     }
 
@@ -339,10 +409,9 @@ class MainActivity : AppCompatActivity() {
             }
         } else if (enable) {
             try {
-                val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
                     data = Uri.parse("package:$packageName")
-                }
-                startActivity(intent)
+                })
             } catch (_: Throwable) {
                 Toast.makeText(this, "Grant Shizuku or use App Settings -> Battery", Toast.LENGTH_SHORT).show()
                 refreshLanIpAndDoze()
@@ -356,10 +425,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun openAppSettings() {
         try {
-            val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+            startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
                 data = Uri.parse("package:$packageName")
-            }
-            startActivity(intent)
+            })
         } catch (_: Throwable) {
             Toast.makeText(this, "Unable to open App Settings", Toast.LENGTH_SHORT).show()
         }
@@ -375,9 +443,7 @@ class MainActivity : AppCompatActivity() {
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 launch {
-                    MirrorStateHolder.state.collect { state ->
-                        renderState(state)
-                    }
+                    MirrorStateHolder.state.collect { state -> renderState(state) }
                 }
                 launch {
                     DebugLog.logText.collect { text ->
@@ -391,7 +457,6 @@ class MainActivity : AppCompatActivity() {
     private fun renderState(state: MirrorUiState) {
         suppressListeners = true
         try {
-            // Shizuku status
             when (state.shizukuStatus) {
                 ShizukuStatus.READY -> {
                     binding.txtShizukuStatus.text = "Connected & Authorized"
@@ -417,16 +482,17 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
-            // Server button & status
             binding.btnToggleServer.text = if (state.serverRunning) "Stop Server" else "Start Server"
-            val btnColor = if (state.serverRunning) R.color.accent_red else R.color.accent_primary
-            binding.btnToggleServer.setBackgroundColor(getColor(btnColor))
+            binding.btnToggleServer.setBackgroundColor(
+                getColor(if (state.serverRunning) R.color.accent_red else R.color.accent_primary)
+            )
 
             binding.txtClientCount.text = "${state.activeClients} client${if (state.activeClients == 1) "" else "s"}"
             val streamTag = when {
                 !state.serverRunning -> "Stopped"
-                state.videoStreaming -> "Audio + Video (${state.activeVideoWidth}x${state.activeVideoHeight})"
-                state.audioStreaming -> "Audio Only (48kHz PCM)"
+                state.audioStreaming && state.videoStreaming -> "Audio + Video (${state.activeVideoWidth}x${state.activeVideoHeight})"
+                state.videoStreaming -> "Video Only (${state.activeVideoWidth}x${state.activeVideoHeight})"
+                state.audioStreaming -> "Audio Only (${state.audioQuality.displayName})"
                 else -> state.statusMessage
             }
             binding.txtStatusDetail.text = if (state.diagnosticInfo.isNotBlank()) {
@@ -435,7 +501,6 @@ class MainActivity : AppCompatActivity() {
                 streamTag
             }
 
-            // LAN URLs
             binding.txtHttpUrl.text = "http://${state.lanIp}:${state.httpPort}"
             binding.txtHttpsUrl.text = "https://${state.lanIp}:${state.httpsPort}"
             binding.txtHttpsUrl.visibility = if (state.httpsEnabled) View.VISIBLE else View.GONE
@@ -445,7 +510,22 @@ class MainActivity : AppCompatActivity() {
             binding.btnMediaProjectionFallback.visibility =
                 if (state.needsMediaProjectionFallback) View.VISIBLE else View.GONE
 
-            // Video settings
+            // Audio settings
+            binding.switchAudioDefault.isChecked = state.audioEnabled
+            val aqIdx = AudioQualityPreset.entries.indexOf(state.audioQuality).coerceAtLeast(0)
+            if (binding.spinnerAudioQuality.selectedItemPosition != aqIdx) {
+                binding.spinnerAudioQuality.setSelection(aqIdx, false)
+            }
+            val abIdx = AudioBufferPreset.entries.indexOf(state.audioBuffer).coerceAtLeast(0)
+            if (binding.spinnerAudioBuffer.selectedItemPosition != abIdx) {
+                binding.spinnerAudioBuffer.setSelection(abIdx, false)
+            }
+            val amIdx = AudioCaptureMode.entries.indexOf(state.audioMode).coerceAtLeast(0)
+            if (binding.spinnerAudioMode.selectedItemPosition != amIdx) {
+                binding.spinnerAudioMode.setSelection(amIdx, false)
+            }
+
+            // Video & control settings
             val vs = state.videoSettings
             binding.switchVideoDefault.isChecked = vs.enabled
 
@@ -468,6 +548,9 @@ class MainActivity : AppCompatActivity() {
             }
             binding.editCustomMaxDim.visibility =
                 if (vs.resolutionPreset == ResolutionPreset.CUSTOM) View.VISIBLE else View.GONE
+            if (binding.editCustomMaxDim.text.toString() != vs.customMaxDimension.toString() && !binding.editCustomMaxDim.hasFocus()) {
+                binding.editCustomMaxDim.setText(vs.customMaxDimension.toString())
+            }
 
             val bitrateProg = (vs.bitrateMbps - 1).coerceIn(0, 19)
             if (binding.seekBitrate.progress != bitrateProg) {
@@ -480,10 +563,8 @@ class MainActivity : AppCompatActivity() {
                 binding.spinnerFps.setSelection(fpsIdx, false)
             }
 
-            val audioIdx = AudioCaptureMode.entries.indexOf(state.audioMode).coerceAtLeast(0)
-            if (binding.spinnerAudioMode.selectedItemPosition != audioIdx) {
-                binding.spinnerAudioMode.setSelection(audioIdx, false)
-            }
+            binding.switchInteractiveControl.isChecked = state.interactiveControlEnabled
+            binding.switchAutoRotate.isChecked = state.autoRotateVideo
         } finally {
             suppressListeners = false
         }

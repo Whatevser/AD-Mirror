@@ -64,7 +64,7 @@
                 <TextView
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="Shizuku Privileged Capture"
+                    android:text="Shizuku Privileged Capture &amp; Input"
                     android:textColor="@color/text_secondary"
                     android:textSize="12sp"
                     android:textStyle="bold" />
@@ -180,21 +180,6 @@
                     android:textColor="@color/text_primary"
                     android:textSize="14sp" />
 
-                <TextView
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="8dp"
-                    android:text="Audio Capture Mode"
-                    android:textColor="@color/text_secondary"
-                    android:textSize="12sp" />
-
-                <Spinner
-                    android:id="@+id/spinnerAudioMode"
-                    android:layout_width="match_parent"
-                    android:layout_height="44dp"
-                    android:layout_marginTop="4dp"
-                    android:background="@color/bg_surface_alt" />
-
                 <com.google.android.material.button.MaterialButton
                     android:id="@+id/btnMediaProjectionFallback"
                     style="@style/Widget.Material3.Button.OutlinedButton"
@@ -206,7 +191,7 @@
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
 
-        <!-- Battery / Doze Whitelist Card -->
+        <!-- Audio Settings Card (Phone-Only, Saved Automatically) -->
         <com.google.android.material.card.MaterialCardView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -222,36 +207,76 @@
                 android:orientation="vertical"
                 android:padding="16dp">
 
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="Audio Settings"
+                    android:textColor="@color/text_secondary"
+                    android:textSize="12sp"
+                    android:textStyle="bold" />
+
                 <com.google.android.material.materialswitch.MaterialSwitch
-                    android:id="@+id/switchDozeWhitelist"
+                    android:id="@+id/switchAudioDefault"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:text="Whitelist from Doze (via Shizuku)"
+                    android:layout_marginTop="6dp"
+                    android:checked="true"
+                    android:text="Audio Streaming Enabled"
                     android:textColor="@color/text_primary"
                     android:textSize="14sp" />
 
                 <TextView
-                    android:layout_width="match_parent"
+                    android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="4dp"
-                    android:text="WakeLock &amp; Low-Latency Wi-Fi lock are held only while a browser client is connected."
+                    android:layout_marginTop="8dp"
+                    android:text="Audio Quality / Codec"
                     android:textColor="@color/text_secondary"
                     android:textSize="12sp" />
 
-                <com.google.android.material.button.MaterialButton
-                    android:id="@+id/btnOpenAppSettings"
-                    style="@style/Widget.Material3.Button.OutlinedButton"
+                <Spinner
+                    android:id="@+id/spinnerAudioQuality"
                     android:layout_width="match_parent"
+                    android:layout_height="44dp"
+                    android:layout_marginTop="4dp"
+                    android:background="@color/bg_surface_alt" />
+
+                <TextView
+                    android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="10dp"
-                    android:text="Open App Settings" />
+                    android:text="Target Buffer / Latency"
+                    android:textColor="@color/text_secondary"
+                    android:textSize="12sp" />
+
+                <Spinner
+                    android:id="@+id/spinnerAudioBuffer"
+                    android:layout_width="match_parent"
+                    android:layout_height="44dp"
+                    android:layout_marginTop="4dp"
+                    android:background="@color/bg_surface_alt" />
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="10dp"
+                    android:text="Audio Routing Mode"
+                    android:textColor="@color/text_secondary"
+                    android:textSize="12sp" />
+
+                <Spinner
+                    android:id="@+id/spinnerAudioMode"
+                    android:layout_width="match_parent"
+                    android:layout_height="44dp"
+                    android:layout_marginTop="4dp"
+                    android:background="@color/bg_surface_alt" />
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
 
-        <!-- Default Video Settings Card -->
+        <!-- Video & Control Settings Card (Phone-Only, Saved Automatically) -->
         <com.google.android.material.card.MaterialCardView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
+            android:layout_marginBottom="12dp"
             app:cardBackgroundColor="@color/bg_card"
             app:cardCornerRadius="14dp"
             app:strokeColor="@color/divider"
@@ -266,7 +291,7 @@
                 <TextView
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="Default Video Settings (OFF by default)"
+                    android:text="Video &amp; Remote Control Settings"
                     android:textColor="@color/text_secondary"
                     android:textSize="12sp"
                     android:textStyle="bold" />
@@ -284,7 +309,7 @@
                 <TextView
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="10dp"
+                    android:layout_marginTop="8dp"
                     android:text="Hardware Codec"
                     android:textColor="@color/text_secondary"
                     android:textSize="12sp" />
@@ -371,6 +396,68 @@
                     android:layout_height="44dp"
                     android:layout_marginTop="4dp"
                     android:background="@color/bg_surface_alt" />
+
+                <com.google.android.material.materialswitch.MaterialSwitch
+                    android:id="@+id/switchInteractiveControl"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="12dp"
+                    android:checked="true"
+                    android:text="Interactive Control (Mouse Tap / Scroll / Keys)"
+                    android:textColor="@color/text_primary"
+                    android:textSize="14sp" />
+
+                <com.google.android.material.materialswitch.MaterialSwitch
+                    android:id="@+id/switchAutoRotate"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:checked="true"
+                    android:text="Auto-Rotate Video on Orientation Change"
+                    android:textColor="@color/text_primary"
+                    android:textSize="14sp" />
+            </LinearLayout>
+        </com.google.android.material.card.MaterialCardView>
+
+        <!-- Battery / Doze Whitelist Card -->
+        <com.google.android.material.card.MaterialCardView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="12dp"
+            app:cardBackgroundColor="@color/bg_card"
+            app:cardCornerRadius="14dp"
+            app:strokeColor="@color/divider"
+            app:strokeWidth="1dp">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:padding="16dp">
+
+                <com.google.android.material.materialswitch.MaterialSwitch
+                    android:id="@+id/switchDozeWhitelist"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="Whitelist from Doze (via Shizuku)"
+                    android:textColor="@color/text_primary"
+                    android:textSize="14sp" />
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:text="WakeLock &amp; Low-Latency Wi-Fi lock are held only while a browser client is connected."
+                    android:textColor="@color/text_secondary"
+                    android:textSize="12sp" />
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnOpenAppSettings"
+                    style="@style/Widget.Material3.Button.OutlinedButton"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="10dp"
+                    android:text="Open App Settings" />
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
 
@@ -378,7 +465,6 @@
         <com.google.android.material.card.MaterialCardView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="12dp"
             app:cardBackgroundColor="@color/bg_card"
             app:cardCornerRadius="14dp"
             app:strokeColor="@color/divider"

@@ -8,16 +8,22 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.hardware.display.DisplayManager
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.os.PowerManager
 import android.util.Log
+import android.view.Display
 import androidx.core.app.NotificationCompat
 import com.admirror.app.R
+import com.admirror.app.model.AudioQualityPreset
 import com.admirror.app.model.DebugLog
 import com.admirror.app.model.MirrorStateHolder
+import com.admirror.app.model.SettingsStore
 import com.admirror.app.model.VideoSettings
 import com.admirror.app.server.MirrorServer
 import com.admirror.app.server.NetworkUtils
@@ -27,6 +33,7 @@ import com.admirror.app.shizuku.ShizukuBridge
 import com.admirror.app.ui.MainActivity
 import java.io.DataInputStream
 import java.io.EOFException
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
 class MirrorForegroundService : Service() {
@@ -40,7 +47,8 @@ class MirrorForegroundService : Service() {
         const val ACTION_STOP = "com.admirror.app.action.STOP"
         const val ACTION_TOGGLE_HTTPS = "com.admirror.app.action.TOGGLE_HTTPS"
         const val ACTION_UPDATE_VIDEO = "com.admirror.app.action.UPDATE_VIDEO"
-        const val ACTION_UPDATE_AUDIO_MODE = "com.admirror.app.action.UPDATE_AUDIO_MODE"
+        const val ACTION_UPDATE_AUDIO = "com.admirror.app.action.UPDATE_AUDIO"
+        const val ACTION_UPDATE_CONTROL = "com.admirror.app.action.UPDATE_CONTROL"
         const val ACTION_MEDIA_PROJECTION_GRANT = "com.admirror.app.action.MEDIA_PROJECTION_GRANT"
 
         const val EXTRA_HTTPS_ENABLED = "extra_https_enabled"
@@ -57,9 +65,19 @@ class MirrorForegroundService : Service() {
     private var wifiLock: WifiManager.WifiLock? = null
     private var mediaProjectionFallback: MediaProjectionVideoFallback? = null
 
+    private val inputExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "ADMirror-InputInject").apply { isDaemon = true }
+    }
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var displayManager: DisplayManager? = null
+    @Volatile
+    private var lastDisplayRotation: Int = -1
+
     private val audioReading = AtomicBoolean(false)
     private var audioReadThread: Thread? = null
     private var audioReadFd: ParcelFileDescriptor? = null
+    @Volatile
+    private var audioUsingOpus: Boolean = false
 
     private val videoReading = AtomicBoolean(false)
     private var videoReadThread: Thread? = null
@@ -74,12 +92,37 @@ class MirrorForegroundService : Service() {
     @Volatile
     private var activeVideoH: Int = 0
 
+    private val displayListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(displayId: Int) {}
+        override fun onDisplayRemoved(displayId: Int) {}
+        override fun onDisplayChanged(displayId: Int) {
+            if (displayId != Display.DEFAULT_DISPLAY) return
+            val state = MirrorStateHolder.current()
+            if (!state.videoStreaming || !state.autoRotateVideo) return
+            val rot = displayManager?.getDisplay(Display.DEFAULT_DISPLAY)?.rotation ?: return
+            if (lastDisplayRotation != -1 && rot != lastDisplayRotation) {
+                lastDisplayRotation = rot
+                DebugLog.log("Video", "Display rotated (rot=$rot) — reconfiguring video stream")
+                Thread({
+                    applyVideoConfig(MirrorStateHolder.current().videoSettings)
+                }, "ADMirror-RotateReconfig").start()
+            } else {
+                lastDisplayRotation = rot
+            }
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
         instance = this
+        SettingsStore.loadIntoState(this)
         ShizukuBridge.init(this)
         mediaProjectionFallback = MediaProjectionVideoFallback(this)
         createNotificationChannel()
+
+        displayManager = getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+        lastDisplayRotation = displayManager?.getDisplay(Display.DEFAULT_DISPLAY)?.rotation ?: -1
+        displayManager?.registerDisplayListener(displayListener, mainHandler)
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -94,6 +137,7 @@ class MirrorForegroundService : Service() {
                 val enable = intent.getBooleanExtra(EXTRA_HTTPS_ENABLED, false)
                 val lanIp = NetworkUtils.getLanIpv4Address()
                 MirrorStateHolder.update { it.copy(httpsEnabled = enable, lanIp = lanIp) }
+                SettingsStore.saveFromState(this)
                 server?.setHttpsEnabled(enable, lanIp)
                 updateNotification()
                 return START_STICKY
@@ -102,10 +146,12 @@ class MirrorForegroundService : Service() {
                 applyVideoConfig(MirrorStateHolder.current().videoSettings)
                 return START_STICKY
             }
-            ACTION_UPDATE_AUDIO_MODE -> {
-                if ((server?.clientCount() ?: 0) > 0) {
-                    startAudioCapture()
-                }
+            ACTION_UPDATE_AUDIO -> {
+                applyAudioConfig()
+                return START_STICKY
+            }
+            ACTION_UPDATE_CONTROL -> {
+                server?.broadcastState()
                 return START_STICKY
             }
             ACTION_MEDIA_PROJECTION_GRANT -> {
@@ -165,8 +211,29 @@ class MirrorForegroundService : Service() {
                 context = this,
                 onClientCountChanged = { count -> handleClientCountChanged(count) },
                 onClientConnected = { client -> handleNewClient(client) },
-                onVideoConfigCommand = { settings -> applyVideoConfig(settings) },
-                onKeyFrameRequested = { requestKeyFrame() }
+                onStreamToggleCommand = { audioEn, videoEn -> handleStreamToggle(audioEn, videoEn) },
+                onClientCapabilitiesChanged = { allSupportOpus -> handleClientCapabilities(allSupportOpus) },
+                onKeyFrameRequested = { requestKeyFrame() },
+                onTouchInput = { a, x, y ->
+                    inputExecutor.execute {
+                        try { ShizukuBridge.getService()?.injectTouch(a, x, y) } catch (_: Throwable) {}
+                    }
+                },
+                onScrollInput = { x, y, dx, dy ->
+                    inputExecutor.execute {
+                        try { ShizukuBridge.getService()?.injectScroll(x, y, dx, dy) } catch (_: Throwable) {}
+                    }
+                },
+                onKeyInput = { code, meta ->
+                    inputExecutor.execute {
+                        try { ShizukuBridge.getService()?.injectKey(code, meta) } catch (_: Throwable) {}
+                    }
+                },
+                onTextInput = { text ->
+                    inputExecutor.execute {
+                        try { ShizukuBridge.getService()?.injectText(text) } catch (_: Throwable) {}
+                    }
+                }
             )
             server = srv
             try {
@@ -196,15 +263,15 @@ class MirrorForegroundService : Service() {
         }
 
         if (prev == 0 && count > 0) {
-            // Transition 0 -> 1: acquire WakeLock + WiFi Low-Latency lock and start capture
             acquireActiveLocks()
-            startAudioCapture()
-            val videoSettings = MirrorStateHolder.current().videoSettings
-            if (videoSettings.enabled) {
-                startVideoCapture(videoSettings)
+            val cur = MirrorStateHolder.current()
+            if (cur.audioEnabled) {
+                startAudioCapture()
+            }
+            if (cur.videoSettings.enabled) {
+                startVideoCapture(cur.videoSettings)
             }
         } else if (count == 0) {
-            // Transition N -> 0: immediately stop AudioRecord + MediaCodec and release locks for near-zero idle drain
             stopVideoCapture()
             stopAudioCapture()
             releaseActiveLocks()
@@ -233,11 +300,55 @@ class MirrorForegroundService : Service() {
     }
 
     @Synchronized
+    private fun handleStreamToggle(audioEnabled: Boolean?, videoEnabled: Boolean?) {
+        var audioChanged = false
+        var videoChanged = false
+        MirrorStateHolder.update { cur ->
+            val newAudio = audioEnabled ?: cur.audioEnabled
+            val newVideo = videoEnabled ?: cur.videoSettings.enabled
+            audioChanged = newAudio != cur.audioEnabled
+            videoChanged = newVideo != cur.videoSettings.enabled
+            cur.copy(
+                audioEnabled = newAudio,
+                videoSettings = cur.videoSettings.copy(enabled = newVideo)
+            )
+        }
+        if (audioChanged || videoChanged) {
+            SettingsStore.saveFromState(this)
+        }
+        if (audioChanged) applyAudioConfig()
+        if (videoChanged) applyVideoConfig(MirrorStateHolder.current().videoSettings)
+        server?.broadcastState()
+        updateNotification()
+    }
+
+    @Synchronized
+    private fun handleClientCapabilities(allSupportOpus: Boolean) {
+        val cur = MirrorStateHolder.current()
+        if (!allSupportOpus && audioUsingOpus && cur.audioStreaming) {
+            DebugLog.log("Audio", "Plain-HTTP client without WebCodecs AudioDecoder connected — switching to PCM16")
+            startAudioCapture()
+        }
+    }
+
+    @Synchronized
+    private fun applyAudioConfig() {
+        val cur = MirrorStateHolder.current()
+        val activeClients = server?.clientCount() ?: 0
+        if (!cur.audioEnabled || activeClients == 0) {
+            stopAudioCapture()
+        } else {
+            startAudioCapture()
+        }
+        server?.broadcastState()
+        updateNotification()
+    }
+
+    @Synchronized
     fun applyVideoConfig(newSettings: VideoSettings) {
         MirrorStateHolder.update { it.copy(videoSettings = newSettings) }
         val activeClients = server?.clientCount() ?: 0
         if (!newSettings.enabled || activeClients == 0) {
-            // Video must stay completely stopped when OFF or when no clients are connected
             stopVideoCapture()
         } else {
             startVideoCapture(newSettings)
@@ -247,10 +358,7 @@ class MirrorForegroundService : Service() {
     }
 
     private fun requestKeyFrame() {
-        try {
-            ShizukuBridge.getService()?.requestKeyFrame()
-        } catch (_: Throwable) {
-        }
+        try { ShizukuBridge.getService()?.requestKeyFrame() } catch (_: Throwable) {}
         mediaProjectionFallback?.requestKeyFrame()
     }
 
@@ -265,9 +373,7 @@ class MirrorForegroundService : Service() {
                     setReferenceCounted(false)
                 }
             }
-            if (wakeLock?.isHeld == false) {
-                wakeLock?.acquire()
-            }
+            if (wakeLock?.isHeld == false) wakeLock?.acquire()
         } catch (t: Throwable) {
             Log.w(TAG, "WakeLock acquire failed: ${t.message}")
         }
@@ -279,26 +385,16 @@ class MirrorForegroundService : Service() {
                     setReferenceCounted(false)
                 }
             }
-            if (wifiLock?.isHeld == false) {
-                wifiLock?.acquire()
-            }
+            if (wifiLock?.isHeld == false) wifiLock?.acquire()
         } catch (t: Throwable) {
             Log.w(TAG, "WifiLock acquire failed: ${t.message}")
         }
-        Log.i(TAG, "Acquired PARTIAL_WAKE_LOCK + WIFI_MODE_FULL_LOW_LATENCY")
     }
 
     @Synchronized
     private fun releaseActiveLocks() {
-        try {
-            if (wakeLock?.isHeld == true) wakeLock?.release()
-        } catch (_: Throwable) {
-        }
-        try {
-            if (wifiLock?.isHeld == true) wifiLock?.release()
-        } catch (_: Throwable) {
-        }
-        Log.i(TAG, "Released WakeLock + WifiLock (idle)")
+        try { if (wakeLock?.isHeld == true) wakeLock?.release() } catch (_: Throwable) {}
+        try { if (wifiLock?.isHeld == true) wifiLock?.release() } catch (_: Throwable) {}
     }
 
     // ==================== AUDIO CAPTURE PIPE ====================
@@ -306,6 +402,9 @@ class MirrorForegroundService : Service() {
     @Synchronized
     private fun startAudioCapture() {
         stopAudioCapture()
+        val cur = MirrorStateHolder.current()
+        if (!cur.audioEnabled) return
+
         val userService = ShizukuBridge.getService()
         if (userService == null) {
             MirrorStateHolder.update {
@@ -314,35 +413,43 @@ class MirrorForegroundService : Service() {
             return
         }
 
-        val pipe = try {
-            ParcelFileDescriptor.createPipe()
-        } catch (t: Throwable) {
-            Log.e(TAG, "Audio createPipe failed", t)
+        val pipe = try { ParcelFileDescriptor.createPipe() } catch (t: Throwable) {
+            DebugLog.error("Audio", "createPipe failed", t)
             return
         }
         val readFd = pipe[0]
         val writeFd = pipe[1]
 
-        val audioMode = MirrorStateHolder.current().audioMode
-        DebugLog.log("Audio", "Starting audio capture (mode=${audioMode.name})")
+        // Automatic PCM fallback if Opus is selected on phone but connected browser cannot decode Opus (e.g. plain HTTP)
+        val allowOpus = server?.allClientsSupportOpus() ?: true
+        val effectivePreset = if (cur.audioQuality.isOpus && !allowOpus) {
+            DebugLog.log("Audio", "Client lacks Opus WebCodecs — auto-falling back to PCM 48kHz 16-bit")
+            AudioQualityPreset.PCM_48K_16B_STEREO
+        } else {
+            cur.audioQuality
+        }
+        audioUsingOpus = effectivePreset.isOpus
+
+        DebugLog.log("Audio", "Starting audio capture (mode=${cur.audioMode.name}, preset=${effectivePreset.id})")
         val started = try {
-            userService.startAudio(writeFd, audioMode.code)
+            userService.startAudio(
+                writeFd,
+                cur.audioMode.code,
+                effectivePreset.formatCode.toInt(),
+                effectivePreset.sampleRate,
+                effectivePreset.channels,
+                effectivePreset.bitrateBps
+            )
         } catch (t: Throwable) {
             DebugLog.error("Audio", "userService.startAudio threw", t)
             false
         } finally {
-            try {
-                writeFd.close()
-            } catch (_: Throwable) {
-            }
+            try { writeFd.close() } catch (_: Throwable) {}
         }
         ShizukuBridge.syncRemoteDebugLogs()
 
         if (!started) {
-            try {
-                readFd.close()
-            } catch (_: Throwable) {
-            }
+            try { readFd.close() } catch (_: Throwable) {}
             val err = try { userService.lastError } catch (_: Throwable) { "" }
             DebugLog.error("Audio", "startAudio failed: $err")
             MirrorStateHolder.update {
@@ -361,32 +468,34 @@ class MirrorForegroundService : Service() {
         audioReadFd = readFd
         audioReading.set(true)
         MirrorStateHolder.update {
-            it.copy(
-                audioStreaming = true,
-                diagnosticInfo = audioDiag.ifEmpty { "Audio active" }
-            )
+            it.copy(audioStreaming = true, diagnosticInfo = audioDiag.ifEmpty { "Audio active" })
         }
         server?.broadcastState()
 
         audioReadThread = Thread({
             val dis = DataInputStream(ParcelFileDescriptor.AutoCloseInputStream(readFd))
-            var pcmBuf = ByteArray(8192)
+            var payloadBuf = ByteArray(16384)
             var rxPackets = 0L
             try {
                 while (audioReading.get()) {
+                    val fmtCode = dis.readByte()
+                    val channels = dis.readByte()
+                    val flags = dis.readByte()
+                    dis.readByte() // pad
+                    val sampleRate = dis.readInt()
                     val tsUs = dis.readLong()
                     val len = dis.readInt()
                     if (len <= 0 || len > 131_072) {
                         DebugLog.error("Audio", "Invalid audio packet len=$len")
                         break
                     }
-                    if (pcmBuf.size < len) pcmBuf = ByteArray(len)
-                    dis.readFully(pcmBuf, 0, len)
+                    if (payloadBuf.size < len) payloadBuf = ByteArray(len)
+                    dis.readFully(payloadBuf, 0, len)
                     rxPackets++
-                    if (rxPackets <= 3L) {
-                        DebugLog.log("Audio", "Pipe received packet #$rxPackets ($len bytes)")
+                    if (rxPackets <= 2L) {
+                        DebugLog.log("Audio", "Pipe rx #$rxPackets (fmt=$fmtCode sr=$sampleRate ch=$channels len=$len)")
                     }
-                    server?.broadcastAudio(tsUs, pcmBuf, len)
+                    server?.broadcastAudio(fmtCode, channels, flags, sampleRate, tsUs, payloadBuf, len)
                 }
             } catch (_: EOFException) {
                 DebugLog.log("Audio", "Audio pipe EOF after $rxPackets packets")
@@ -394,6 +503,7 @@ class MirrorForegroundService : Service() {
                 if (audioReading.get()) DebugLog.error("Audio", "Audio pipe read ended after $rxPackets packets", t)
             } finally {
                 audioReading.set(false)
+                audioUsingOpus = false
                 ShizukuBridge.syncRemoteDebugLogs()
                 MirrorStateHolder.update { it.copy(audioStreaming = false) }
                 server?.broadcastState()
@@ -404,14 +514,9 @@ class MirrorForegroundService : Service() {
     @Synchronized
     private fun stopAudioCapture() {
         audioReading.set(false)
-        try {
-            ShizukuBridge.getService()?.stopAudio()
-        } catch (_: Throwable) {
-        }
-        try {
-            audioReadFd?.close()
-        } catch (_: Throwable) {
-        }
+        audioUsingOpus = false
+        try { ShizukuBridge.getService()?.stopAudio() } catch (_: Throwable) {}
+        try { audioReadFd?.close() } catch (_: Throwable) {}
         audioReadFd = null
         audioReadThread?.let {
             if (it != Thread.currentThread()) {
@@ -430,13 +535,10 @@ class MirrorForegroundService : Service() {
         if (!settings.enabled) return
 
         val userService = ShizukuBridge.getService()
-        val displayInfo = try {
-            userService?.displayInfo
-        } catch (_: Throwable) {
-            null
-        }
+        val displayInfo = try { userService?.displayInfo } catch (_: Throwable) { null }
         val nativeW = displayInfo?.getOrNull(0) ?: resources.displayMetrics.widthPixels
         val nativeH = displayInfo?.getOrNull(1) ?: resources.displayMetrics.heightPixels
+        lastDisplayRotation = displayInfo?.getOrNull(2) ?: (displayManager?.getDisplay(Display.DEFAULT_DISPLAY)?.rotation ?: 0)
         val (targetW, targetH) = settings.resolveTargetSize(nativeW, nativeH)
         val bitrateBps = settings.bitrateMbps.coerceIn(1, 20) * 1_000_000
         val fps = settings.fps.coerceIn(15, 120)
@@ -446,13 +548,8 @@ class MirrorForegroundService : Service() {
         activeVideoH = targetH
         cachedVideoConfigPacket = null
 
-        // Primary path: Shizuku privileged virtual display + hardware MediaCodec (no MediaProjection dialog!)
         if (userService != null) {
-            val pipe = try {
-                ParcelFileDescriptor.createPipe()
-            } catch (_: Throwable) {
-                null
-            }
+            val pipe = try { ParcelFileDescriptor.createPipe() } catch (_: Throwable) { null }
             if (pipe != null) {
                 val readFd = pipe[0]
                 val writeFd = pipe[1]
@@ -515,7 +612,6 @@ class MirrorForegroundService : Service() {
             }
         }
 
-        // Fallback path: MediaProjection if already granted
         val fallback = mediaProjectionFallback
         if (fallback != null && fallback.hasGrant()) {
             val ok = fallback.start(settings.codec.mimeType, targetW, targetH, bitrateBps, fps) { flags, ptsUs, payload ->
@@ -535,7 +631,6 @@ class MirrorForegroundService : Service() {
             }
         }
 
-        // Neither Shizuku virtual display nor MediaProjection succeeded yet — flag UI for optional MediaProjection fallback
         val err = try { userService?.lastError.orEmpty() } catch (_: Throwable) { "" }
         MirrorStateHolder.update {
             it.copy(
@@ -565,15 +660,9 @@ class MirrorForegroundService : Service() {
     @Synchronized
     private fun stopVideoCapture() {
         videoReading.set(false)
-        try {
-            ShizukuBridge.getService()?.stopVideo()
-        } catch (_: Throwable) {
-        }
+        try { ShizukuBridge.getService()?.stopVideo() } catch (_: Throwable) {}
         mediaProjectionFallback?.stop()
-        try {
-            videoReadFd?.close()
-        } catch (_: Throwable) {
-        }
+        try { videoReadFd?.close() } catch (_: Throwable) {}
         videoReadFd = null
         videoReadThread?.let {
             if (it != Thread.currentThread()) {
@@ -612,22 +701,23 @@ class MirrorForegroundService : Service() {
             }
         }
         val title = if (state.activeClients > 0) {
-            val mode = if (state.videoStreaming) "Audio + Video" else "Audio Only"
+            val mode = when {
+                state.audioStreaming && state.videoStreaming -> "Audio + Video"
+                state.videoStreaming -> "Video Only"
+                state.audioStreaming -> "Audio Only"
+                else -> "Connected"
+            }
             "AD-Mirror • ${state.activeClients} connected ($mode)"
         } else {
             "AD-Mirror • Idle (0 clients)"
         }
 
         val openIntent = PendingIntent.getActivity(
-            this,
-            0,
-            Intent(this, MainActivity::class.java),
+            this, 0, Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
         val stopIntent = PendingIntent.getService(
-            this,
-            1,
-            Intent(this, MirrorForegroundService::class.java).apply { action = ACTION_STOP },
+            this, 1, Intent(this, MirrorForegroundService::class.java).apply { action = ACTION_STOP },
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
 
@@ -671,6 +761,8 @@ class MirrorForegroundService : Service() {
     }
 
     override fun onDestroy() {
+        try { displayManager?.unregisterDisplayListener(displayListener) } catch (_: Throwable) {}
+        inputExecutor.shutdownNow()
         stopVideoCapture()
         stopAudioCapture()
         releaseActiveLocks()

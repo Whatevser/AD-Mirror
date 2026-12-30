@@ -5,12 +5,8 @@ import android.util.Base64
 import android.util.Log
 import com.admirror.app.model.DebugLog
 import com.admirror.app.model.MirrorStateHolder
-import com.admirror.app.model.ResolutionPreset
 import com.admirror.app.model.ShizukuStatus
-import com.admirror.app.model.VideoCodec
-import com.admirror.app.model.VideoSettings
 import com.admirror.app.shizuku.ShizukuBridge
-import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
@@ -31,16 +27,20 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Lightweight single-port HTTP + RFC 6455 WebSocket server.
- * Supports plain HTTP/WS on port 8080 (0.0.0.0) and optional self-signed HTTPS/WSS on port 8443.
- * Same-origin HTTP+WS multiplexing ensures accepting the self-signed HTTPS certificate immediately
- * authorizes WSS on the exact same port.
+ * Supports plain HTTP/WS on :8080 and optional self-signed HTTPS/WSS on :8443.
+ * Settings are phone-only; browser clients toggle Audio/Video streams and send interactive input events.
  */
 class MirrorServer(
     private val context: Context,
     private val onClientCountChanged: (Int) -> Unit,
     private val onClientConnected: (WsClient) -> Unit,
-    private val onVideoConfigCommand: (VideoSettings) -> Unit,
-    private val onKeyFrameRequested: () -> Unit
+    private val onStreamToggleCommand: (audioEnabled: Boolean?, videoEnabled: Boolean?) -> Unit,
+    private val onClientCapabilitiesChanged: (allSupportOpus: Boolean) -> Unit,
+    private val onKeyFrameRequested: () -> Unit,
+    private val onTouchInput: (action: Int, nx: Float, ny: Float) -> Unit,
+    private val onScrollInput: (nx: Float, ny: Float, dx: Float, dy: Float) -> Unit,
+    private val onKeyInput: (keyCode: Int, metaState: Int) -> Unit,
+    private val onTextInput: (text: String) -> Unit
 ) {
 
     companion object {
@@ -117,32 +117,29 @@ class MirrorServer(
     }
 
     private fun stopHttpsListener() {
-        try {
-            httpsServerSocket?.close()
-        } catch (_: Throwable) {
-        }
+        try { httpsServerSocket?.close() } catch (_: Throwable) {}
         httpsServerSocket = null
         httpsAcceptThread = null
     }
 
     fun stop() {
         if (!running.getAndSet(false)) return
-        try {
-            httpServerSocket?.close()
-        } catch (_: Throwable) {
-        }
+        try { httpServerSocket?.close() } catch (_: Throwable) {}
         httpServerSocket = null
         stopHttpsListener()
 
-        for (c in clients) {
-            c.close()
-        }
+        for (c in clients) c.close()
         clients.clear()
         onClientCountChanged(0)
         Log.i(TAG, "Server stopped")
     }
 
     fun clientCount(): Int = clients.size
+
+    fun allClientsSupportOpus(): Boolean {
+        if (clients.isEmpty()) return true
+        return clients.all { it.supportsOpus }
+    }
 
     private fun acceptLoop(serverSocket: ServerSocket, label: String) {
         while (running.get() && !serverSocket.isClosed) {
@@ -200,7 +197,6 @@ class MirrorServer(
                 output.write(handshake.toByteArray(Charsets.US_ASCII))
                 output.flush()
 
-                // Disable read timeout for long-lived WebSocket connection
                 socket.soTimeout = 0
                 val client = WsClient(socket, input, output)
                 registerClient(client)
@@ -243,10 +239,7 @@ class MirrorServer(
             }
             socket.close()
         } catch (_: Throwable) {
-            try {
-                socket.close()
-            } catch (_: Throwable) {
-            }
+            try { socket.close() } catch (_: Throwable) {}
         }
     }
 
@@ -326,14 +319,30 @@ class MirrorServer(
         }
     }
 
-    fun broadcastAudio(timestampUs: Long, pcmData: ByteArray, length: Int) {
+    /**
+     * 16-byte 4-byte-aligned audio packet:
+     * [0]=0x01, [1]=formatCode(0=PCM16,1=PCMF32,2=Opus), [2]=channels(1|2), [3]=flags,
+     * [4..7]=sampleRate(uint32 BE), [8..15]=timestampUs(uint64 BE), [16..N]=payload
+     */
+    fun broadcastAudio(
+        formatCode: Byte,
+        channels: Byte,
+        flags: Byte,
+        sampleRate: Int,
+        timestampUs: Long,
+        payload: ByteArray,
+        length: Int
+    ) {
         if (clients.isEmpty()) return
-        // 12-byte 4-byte-aligned header: [type:1][pad:3][timestampUs:8][pcmData...]
-        val frame = ByteArray(12 + length)
+        val frame = ByteArray(16 + length)
         frame[0] = PACKET_TYPE_AUDIO
-        val bb = ByteBuffer.wrap(frame, 4, 8).order(ByteOrder.BIG_ENDIAN)
+        frame[1] = formatCode
+        frame[2] = channels
+        frame[3] = flags
+        val bb = ByteBuffer.wrap(frame, 4, 12).order(ByteOrder.BIG_ENDIAN)
+        bb.putInt(sampleRate)
         bb.putLong(timestampUs)
-        System.arraycopy(pcmData, 0, frame, 12, length)
+        System.arraycopy(payload, 0, frame, 16, length)
 
         for (c in clients) {
             c.enqueueBinary(frame, isAudio = true, isCritical = false)
@@ -372,28 +381,30 @@ class MirrorServer(
 
     fun buildStateJson(): JSONObject {
         val s = MirrorStateHolder.current()
-        val codecsArr = JSONArray()
-        for (c in s.availableCodecs) codecsArr.put(c.id)
-
         return JSONObject().apply {
             put("type", "state")
             put("audio", JSONObject().apply {
-                put("sampleRate", 48000)
-                put("channels", 2)
-                put("bitsPerSample", 16)
+                put("enabled", s.audioEnabled)
                 put("active", s.audioStreaming)
+                put("quality", s.audioQuality.displayName)
+                put("formatCode", s.audioQuality.formatCode.toInt())
+                put("sampleRate", s.audioQuality.sampleRate)
+                put("channels", s.audioQuality.channels)
+                put("bufferMs", s.audioBuffer.ms)
             })
             put("video", JSONObject().apply {
                 put("enabled", s.videoSettings.enabled)
                 put("streaming", s.videoStreaming)
-                put("codec", s.videoSettings.codec.id)
-                put("resolution", s.videoSettings.resolutionPreset.id)
-                put("customMaxDim", s.videoSettings.customMaxDimension)
+                put("codec", s.videoSettings.codec.displayName)
+                put("resolution", s.videoSettings.resolutionPreset.displayName)
                 put("width", s.activeVideoWidth)
                 put("height", s.activeVideoHeight)
                 put("bitrateMbps", s.videoSettings.bitrateMbps)
                 put("fps", s.videoSettings.fps)
-                put("availableCodecs", codecsArr)
+            })
+            put("control", JSONObject().apply {
+                put("enabled", s.interactiveControlEnabled)
+                put("autoRotate", s.autoRotateVideo)
             })
             put("server", JSONObject().apply {
                 put("httpsEnabled", s.httpsEnabled)
@@ -418,23 +429,47 @@ class MirrorServer(
                     }
                     client.sendText(reply.toString())
                 }
+                "hello" -> {
+                    client.supportsOpus = json.optBoolean("supportsOpus", false)
+                    onClientCapabilitiesChanged(allClientsSupportOpus())
+                }
+                "stream_toggle" -> {
+                    val audio = if (json.has("audio")) json.optBoolean("audio") else null
+                    val video = if (json.has("video")) json.optBoolean("video") else null
+                    onStreamToggleCommand(audio, video)
+                }
                 "request_keyframe" -> {
                     onKeyFrameRequested()
                 }
-                "video_config" -> {
-                    val cur = MirrorStateHolder.current()
-                    val available = cur.availableCodecs
-                    val requestedCodec = VideoCodec.fromId(json.optString("codec", cur.videoSettings.codec.id))
-                    val validCodec = if (available.contains(requestedCodec)) requestedCodec else available.first()
-                    val newSettings = VideoSettings(
-                        enabled = json.optBoolean("enabled", cur.videoSettings.enabled),
-                        codec = validCodec,
-                        resolutionPreset = ResolutionPreset.fromId(json.optString("resolution", cur.videoSettings.resolutionPreset.id)),
-                        customMaxDimension = json.optInt("customMaxDim", cur.videoSettings.customMaxDimension).coerceIn(320, 4096),
-                        bitrateMbps = json.optInt("bitrateMbps", cur.videoSettings.bitrateMbps).coerceIn(1, 20),
-                        fps = json.optInt("fps", cur.videoSettings.fps).coerceIn(15, 120)
-                    )
-                    onVideoConfigCommand(newSettings)
+                "touch" -> {
+                    if (!MirrorStateHolder.current().interactiveControlEnabled) return
+                    val a = json.optInt("a", -1)
+                    val x = json.optDouble("x", -1.0).toFloat()
+                    val y = json.optDouble("y", -1.0).toFloat()
+                    if (a in 0..3 && x in 0f..1f && y in 0f..1f) {
+                        onTouchInput(a, x, y)
+                    }
+                }
+                "scroll" -> {
+                    if (!MirrorStateHolder.current().interactiveControlEnabled) return
+                    val x = json.optDouble("x", 0.5).toFloat()
+                    val y = json.optDouble("y", 0.5).toFloat()
+                    val dx = json.optDouble("dx", 0.0).toFloat()
+                    val dy = json.optDouble("dy", 0.0).toFloat()
+                    onScrollInput(x, y, dx, dy)
+                }
+                "key" -> {
+                    if (!MirrorStateHolder.current().interactiveControlEnabled) return
+                    val code = json.optInt("code", 0)
+                    val meta = json.optInt("meta", 0)
+                    if (code > 0) onKeyInput(code, meta)
+                }
+                "text" -> {
+                    if (!MirrorStateHolder.current().interactiveControlEnabled) return
+                    val str = json.optString("t", "")
+                    if (str.isNotEmpty() && str.length <= 64) {
+                        onTextInput(str)
+                    }
                 }
             }
         } catch (t: Throwable) {
@@ -447,6 +482,9 @@ class MirrorServer(
         private val input: BufferedInputStream,
         private val output: OutputStream
     ) {
+        @Volatile
+        var supportsOpus: Boolean = true
+
         private val open = AtomicBoolean(true)
         private val sendQueue = LinkedBlockingQueue<OutboundFrame>(64)
 
@@ -476,7 +514,6 @@ class MirrorServer(
             if (!open.get()) return
             val frame = OutboundFrame(0x2, payload)
             if (sendQueue.offer(frame)) return
-            // Drop oldest non-critical frames when client falls behind to preserve low latency
             if (isCritical || isAudio) {
                 sendQueue.poll()
                 sendQueue.offer(frame)
@@ -512,9 +549,9 @@ class MirrorServer(
 
                     when (opcode) {
                         0x1 -> handleClientText(this, String(payload, Charsets.UTF_8))
-                        0x8 -> break // Close frame
-                        0x9 -> enqueueControl(0xA, payload) // Ping -> Pong
-                        0xA -> { /* Pong */ }
+                        0x8 -> break
+                        0x9 -> enqueueControl(0xA, payload)
+                        0xA -> {}
                     }
                 }
             } catch (_: EOFException) {
@@ -541,9 +578,7 @@ class MirrorServer(
             val packet = ByteArray(headerLen + len)
             packet[0] = (0x80 or (opcode and 0x0F)).toByte()
             when {
-                len < 126 -> {
-                    packet[1] = len.toByte()
-                }
+                len < 126 -> packet[1] = len.toByte()
                 len <= 65535 -> {
                     packet[1] = 126.toByte()
                     packet[2] = (len ushr 8).toByte()
@@ -557,9 +592,7 @@ class MirrorServer(
                     }
                 }
             }
-            if (len > 0) {
-                System.arraycopy(payload, 0, packet, headerLen, len)
-            }
+            if (len > 0) System.arraycopy(payload, 0, packet, headerLen, len)
             output.write(packet)
             output.flush()
         }
@@ -567,10 +600,7 @@ class MirrorServer(
         fun close() {
             if (!open.getAndSet(false)) return
             writerThread.interrupt()
-            try {
-                socket.close()
-            } catch (_: Throwable) {
-            }
+            try { socket.close() } catch (_: Throwable) {}
         }
     }
 

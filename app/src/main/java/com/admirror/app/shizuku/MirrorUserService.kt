@@ -27,13 +27,20 @@ import android.os.IBinder
 import android.os.ParcelFileDescriptor
 import android.os.PowerManager
 import android.os.Process
+import android.os.SystemClock
 import android.util.Log
 import android.view.Display
+import android.view.InputDevice
+import android.view.InputEvent
+import android.view.KeyCharacterMap
+import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.Surface
 import androidx.annotation.Keep
 import com.admirror.app.IMirrorUserService
 import com.admirror.app.model.HardwareCodecDetector
 import java.io.File
+import java.lang.reflect.Method
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.text.SimpleDateFormat
@@ -49,11 +56,17 @@ class MirrorUserService : IMirrorUserService.Stub {
     companion object {
         private const val TAG = "ADMirrorUserService"
         private const val SHELL_PACKAGE_NAME = "com.android.shell"
-        private const val SAMPLE_RATE = 48_000
-        private const val CHANNELS = 2
-        private const val BYTES_PER_SAMPLE = 2
-        // Exact scrcpy AudioConfig.MAX_READ_SIZE: 1024 stereo 16-bit frames = 4096 bytes (~21.3ms)
-        private const val AUDIO_READ_BYTES = 1024 * CHANNELS * BYTES_PER_SAMPLE
+        private const val CAPTURE_SAMPLE_RATE = 48_000
+        private const val CAPTURE_CHANNELS = 2
+        private const val BYTES_PER_PCM16_SAMPLE = 2
+        // 1024 frames = 4096 bytes (~21.3ms) for PCM16; 960 frames = 3840 bytes (exact 20ms) for Opus
+        private const val PCM16_READ_BYTES = 1024 * CAPTURE_CHANNELS * BYTES_PER_PCM16_SAMPLE
+        private const val OPUS_FRAME_BYTES = 960 * CAPTURE_CHANNELS * BYTES_PER_PCM16_SAMPLE
+        private const val PCMF32_READ_BYTES = 1024 * CAPTURE_CHANNELS * 4
+
+        const val AUDIO_FMT_PCM16 = 0
+        const val AUDIO_FMT_PCMF32 = 1
+        const val AUDIO_FMT_OPUS = 2
 
         const val AUDIO_MODE_AUTO = 0
         const val AUDIO_MODE_POLICY_KEEP_SPEAKER = 1
@@ -62,6 +75,8 @@ class MirrorUserService : IMirrorUserService.Stub {
 
         const val VIDEO_FLAG_KEYFRAME: Byte = 0x01
         const val VIDEO_FLAG_CONFIG: Byte = 0x02
+
+        private const val INJECT_INPUT_EVENT_MODE_ASYNC = 0
     }
 
     private val baseContext: Context?
@@ -75,7 +90,7 @@ class MirrorUserService : IMirrorUserService.Stub {
     @Volatile
     private var lastError: String = ""
 
-    private val debugBuffer = ArrayDeque<String>(200)
+    private val debugBuffer = ArrayDeque<String>(220)
 
     // Audio state
     private val audioRunning = AtomicBoolean(false)
@@ -103,6 +118,17 @@ class MirrorUserService : IMirrorUserService.Stub {
     @Volatile
     private var videoFd: ParcelFileDescriptor? = null
 
+    // Input injection state
+    @Volatile
+    private var inputManagerObj: Any? = null
+    @Volatile
+    private var injectInputEventMethod: Method? = null
+    @Volatile
+    private var touchDownTime: Long = 0L
+    private val keyCharMap: KeyCharacterMap by lazy {
+        KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD)
+    }
+
     @Keep
     constructor() {
         this.baseContext = obtainSystemContext()
@@ -119,7 +145,7 @@ class MirrorUserService : IMirrorUserService.Stub {
     private fun dlog(msg: String) {
         Log.i(TAG, msg)
         val ts = SimpleDateFormat("HH:mm:ss.SSS", Locale.US).format(Date())
-        if (debugBuffer.size >= 200) debugBuffer.removeFirst()
+        if (debugBuffer.size >= 220) debugBuffer.removeFirst()
         debugBuffer.addLast("[$ts] [UserSvc] $msg")
     }
 
@@ -248,7 +274,7 @@ class MirrorUserService : IMirrorUserService.Stub {
         }
     }
 
-    // ==================== SHIZUKU DEVICE / AUDIO / VIDEO PROBE ====================
+    // ==================== SHIZUKU DEVICE / AUDIO / VIDEO / INPUT PROBE ====================
 
     @SuppressLint("PrivateApi", "DiscouragedPrivateApi")
     override fun probeDeviceEnvironment(): String {
@@ -266,13 +292,13 @@ class MirrorUserService : IMirrorUserService.Stub {
         }
         sb.appendLine("Process: uid=${Process.myUid()} pid=${Process.myPid()} selinux=$selinux")
 
-        // Permissions check
         val perms = listOf(
             "android.permission.CAPTURE_AUDIO_OUTPUT",
             "android.permission.CAPTURE_VOICE_COMMUNICATION_OUTPUT",
             "android.permission.MODIFY_AUDIO_ROUTING",
             "android.permission.RECORD_AUDIO",
-            "android.permission.CAPTURE_VIDEO_OUTPUT"
+            "android.permission.CAPTURE_VIDEO_OUTPUT",
+            "android.permission.INJECT_EVENTS"
         )
         sb.appendLine("Permissions:")
         for (p in perms) {
@@ -282,7 +308,9 @@ class MirrorUserService : IMirrorUserService.Stub {
             sb.appendLine("  - $p: $res")
         }
 
-        // Displays
+        val inputReady = ensureInputInjector()
+        sb.appendLine("Input Injection: ready=$inputReady (${inputManagerObj?.javaClass?.simpleName ?: "none"})")
+
         sb.appendLine("Displays:")
         try {
             val dmgClass = Class.forName("android.hardware.display.DisplayManagerGlobal")
@@ -302,38 +330,25 @@ class MirrorUserService : IMirrorUserService.Stub {
         } catch (t: Throwable) {
             sb.appendLine("  DisplayManagerGlobal error: ${t.message}")
         }
-        val hasStaticVd = try {
-            DisplayManager::class.java.getMethod(
-                "createVirtualDisplay",
-                String::class.java, Int::class.javaPrimitiveType, Int::class.javaPrimitiveType,
-                Int::class.javaPrimitiveType, Surface::class.java
-            )
-            true
-        } catch (_: Throwable) { false }
-        val hasSurfaceControl = try {
-            Class.forName("android.view.SurfaceControl")
-                .getMethod("createDisplay", String::class.java, Boolean::class.javaPrimitiveType)
-            true
-        } catch (_: Throwable) { false }
-        sb.appendLine("  Mirror APIs: staticDisplayManager=$hasStaticVd, surfaceControlCreateDisplay=$hasSurfaceControl")
 
-        // Hardware Video Encoders
         sb.appendLine("Hardware Video Encoders:")
         try {
             val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
             for (info in list.codecInfos) {
                 if (!info.isEncoder) continue
                 val videoTypes = info.supportedTypes.filter { it.startsWith("video/", ignoreCase = true) }
-                if (videoTypes.isEmpty()) continue
-                if (info.isHardwareAccelerated && !info.isSoftwareOnly) {
+                if (videoTypes.isNotEmpty() && info.isHardwareAccelerated && !info.isSoftwareOnly) {
                     sb.appendLine("  - ${info.name} [alias=${info.isAlias}] types=${videoTypes.joinToString(",")}")
                 }
             }
+            val opusEnc = list.codecInfos.firstOrNull { info ->
+                info.isEncoder && info.supportedTypes.any { it.equals(MediaFormat.MIMETYPE_AUDIO_OPUS, ignoreCase = true) }
+            }
+            sb.appendLine("Audio Opus Encoder: ${opusEnc?.name ?: "unavailable"}")
         } catch (t: Throwable) {
             sb.appendLine("  MediaCodecList error: ${t.message}")
         }
 
-        // Audio Devices & AudioPolicy APIs
         sb.appendLine("Audio Subsystem:")
         try {
             val am = ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
@@ -346,35 +361,12 @@ class MirrorUserService : IMirrorUserService.Stub {
                 sb.appendLine("  Inputs (${ins.size}): " + ins.joinToString(", ") {
                     "${it.productName}(type=${audioDeviceTypeName(it.type)},id=${it.id})"
                 })
-                val activePlaybacks = am.activePlaybackConfigurations
-                sb.appendLine("  ActivePlaybackConfigs: ${activePlaybacks.size} " + activePlaybacks.joinToString(", ") {
-                    "usage=${it.audioAttributes.usage}/ct=${it.audioAttributes.contentType}"
-                })
             }
         } catch (t: Throwable) {
             sb.appendLine("  AudioManager devices error: ${t.message}")
         }
 
-        try {
-            val amMethods = AudioManager::class.java.declaredMethods
-                .filter { it.name.contains("AudioPolicy", ignoreCase = true) }
-                .map { "${it.name}(${it.parameterTypes.joinToString(",") { p -> p.simpleName }})" }
-            sb.appendLine("  AudioManager policy methods: ${amMethods.joinToString("; ")}")
-        } catch (_: Throwable) {
-        }
-
-        try {
-            val ruleBuilderClass = Class.forName("android.media.audiopolicy.AudioMixingRule\$Builder")
-            val methods = ruleBuilderClass.methods
-                .filter { it.name.contains("Rule") || it.name.contains("Mix") || it.name.contains("Voice") }
-                .map { "${it.name}(${it.parameterTypes.joinToString(",") { p -> p.simpleName }})" }
-                .distinct()
-            sb.appendLine("  AudioMixingRule.Builder: ${methods.joinToString("; ")}")
-        } catch (t: Throwable) {
-            sb.appendLine("  AudioMixingRule.Builder inspect err: ${t.message}")
-        }
-
-        val report = sb.toString().trim()
+        val report = sb.toString().replace("\u0000", "").trim()
         dlog("Device environment probe completed (${report.length} chars)")
         return report
     }
@@ -394,10 +386,173 @@ class MirrorUserService : IMirrorUserService.Stub {
         else -> "TYPE_$type"
     }
 
-    // ==================== PRIVILEGED AUDIO CAPTURE ====================
+    // ==================== PRIVILEGED INPUT INJECTION (TOUCH / SCROLL / KEY / TEXT) ====================
+
+    @Synchronized
+    @SuppressLint("PrivateApi")
+    private fun ensureInputInjector(): Boolean {
+        if (inputManagerObj != null && injectInputEventMethod != null) return true
+        val classNames = listOf(
+            "android.hardware.input.InputManagerGlobal",
+            "android.hardware.input.InputManager"
+        )
+        for (clsName in classNames) {
+            try {
+                val cls = Class.forName(clsName)
+                val instance = cls.getDeclaredMethod("getInstance").invoke(null) ?: continue
+                val method = cls.getMethod(
+                    "injectInputEvent",
+                    InputEvent::class.java,
+                    Int::class.javaPrimitiveType
+                )
+                inputManagerObj = instance
+                injectInputEventMethod = method
+                dlog("Input injector initialized via $clsName")
+                return true
+            } catch (_: Throwable) {
+            }
+        }
+        dlog("Input injector unavailable on this device")
+        return false
+    }
+
+    private fun injectEvent(event: InputEvent): Boolean {
+        if (!ensureInputInjector()) return false
+        return try {
+            val res = injectInputEventMethod!!.invoke(inputManagerObj, event, INJECT_INPUT_EVENT_MODE_ASYNC)
+            (res as? Boolean) ?: true
+        } catch (t: Throwable) {
+            val root = t.cause ?: t
+            dlog("injectInputEvent failed: ${root.javaClass.simpleName}: ${root.message}")
+            false
+        }
+    }
+
+    override fun injectTouch(action: Int, normX: Float, normY: Float): Boolean {
+        val info = getDisplayInfo()
+        val x = (normX.coerceIn(0f, 1f) * info[0])
+        val y = (normY.coerceIn(0f, 1f) * info[1])
+        val now = SystemClock.uptimeMillis()
+
+        val motionAction = when (action) {
+            0 -> {
+                touchDownTime = now
+                MotionEvent.ACTION_DOWN
+            }
+            1 -> MotionEvent.ACTION_UP
+            2 -> MotionEvent.ACTION_MOVE
+            else -> MotionEvent.ACTION_CANCEL
+        }
+        val downTime = if (touchDownTime > 0L) touchDownTime else now
+
+        val props = arrayOf(MotionEvent.PointerProperties().apply {
+            id = 0
+            toolType = MotionEvent.TOOL_TYPE_FINGER
+        })
+        val coords = arrayOf(MotionEvent.PointerCoords().apply {
+            this.x = x
+            this.y = y
+            pressure = if (motionAction == MotionEvent.ACTION_UP || motionAction == MotionEvent.ACTION_CANCEL) 0f else 1f
+            size = 1f
+        })
+
+        val event = MotionEvent.obtain(
+            downTime,
+            now,
+            motionAction,
+            1,
+            props,
+            coords,
+            0,
+            0,
+            1f,
+            1f,
+            0,
+            0,
+            InputDevice.SOURCE_TOUCHSCREEN,
+            0
+        )
+        return try {
+            injectEvent(event)
+        } finally {
+            event.recycle()
+        }
+    }
+
+    override fun injectScroll(normX: Float, normY: Float, hScroll: Float, vScroll: Float): Boolean {
+        val info = getDisplayInfo()
+        val x = (normX.coerceIn(0f, 1f) * info[0])
+        val y = (normY.coerceIn(0f, 1f) * info[1])
+        val now = SystemClock.uptimeMillis()
+
+        val props = arrayOf(MotionEvent.PointerProperties().apply {
+            id = 0
+            toolType = MotionEvent.TOOL_TYPE_MOUSE
+        })
+        val coords = arrayOf(MotionEvent.PointerCoords().apply {
+            this.x = x
+            this.y = y
+            setAxisValue(MotionEvent.AXIS_HSCROLL, hScroll)
+            setAxisValue(MotionEvent.AXIS_VSCROLL, vScroll)
+        })
+
+        val event = MotionEvent.obtain(
+            now,
+            now,
+            MotionEvent.ACTION_SCROLL,
+            1,
+            props,
+            coords,
+            0,
+            0,
+            1f,
+            1f,
+            0,
+            0,
+            InputDevice.SOURCE_MOUSE,
+            0
+        )
+        return try {
+            injectEvent(event)
+        } finally {
+            event.recycle()
+        }
+    }
+
+    override fun injectKey(keyCode: Int, metaState: Int): Boolean {
+        val now = SystemClock.uptimeMillis()
+        val down = KeyEvent(
+            now, now, KeyEvent.ACTION_DOWN, keyCode, 0, metaState,
+            KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD
+        )
+        val up = KeyEvent(
+            now, now + 10, KeyEvent.ACTION_UP, keyCode, 0, metaState,
+            KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD
+        )
+        return injectEvent(down) && injectEvent(up)
+    }
+
+    override fun injectText(text: String?): Boolean {
+        if (text.isNullOrEmpty()) return false
+        val events = keyCharMap.getEvents(text.toCharArray()) ?: return false
+        var ok = true
+        for (ev in events) {
+            if (!injectEvent(ev)) ok = false
+        }
+        return ok
+    }
+
+    // ==================== PRIVILEGED AUDIO CAPTURE (PCM16 / PCM FLOAT32 / OPUS) ====================
 
     @SuppressLint("MissingPermission")
-    override fun startAudio(writeFd: ParcelFileDescriptor?, audioMode: Int): Boolean {
+    override fun startAudio(
+        writeFd: ParcelFileDescriptor?,
+        audioMode: Int,
+        formatCode: Int,
+        targetSampleRate: Int,
+        targetChannels: Int,
+        opusBitrateBps: Int
+    ): Boolean {
         if (writeFd == null) {
             lastError = "Audio pipe FD is null"
             dlog(lastError)
@@ -405,20 +560,308 @@ class MirrorUserService : IMirrorUserService.Stub {
         }
         stopAudio()
         ensureShellWorkarounds()
-        dlog("startAudio(mode=$audioMode, api=${Build.VERSION.SDK_INT})")
+        dlog("startAudio(mode=$audioMode fmt=$formatCode sr=$targetSampleRate ch=$targetChannels opusBr=$opusBitrateBps)")
 
         val shellCtx = getShellFakeContext()
-        val format = AudioFormat.Builder()
-            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-            .setSampleRate(SAMPLE_RATE)
+        val wantFloatCapture = (formatCode == AUDIO_FMT_PCMF32)
+        val captureEncoding = if (wantFloatCapture) AudioFormat.ENCODING_PCM_FLOAT else AudioFormat.ENCODING_PCM_16BIT
+
+        var captureFormat = AudioFormat.Builder()
+            .setEncoding(captureEncoding)
+            .setSampleRate(CAPTURE_SAMPLE_RATE)
             .setChannelMask(AudioFormat.CHANNEL_IN_STEREO)
             .build()
 
+        var actualCaptureEncoding = captureEncoding
+        var recResult = openPrivilegedAudioRecord(shellCtx, captureFormat, audioMode)
+
+        // If native PCM_FLOAT failed on this HAL, retry capture with PCM_16BIT and upconvert to Float32 in software
+        if (recResult == null && wantFloatCapture) {
+            dlog("Native ENCODING_PCM_FLOAT unsupported by HAL; falling back to PCM16 -> Float32 conversion")
+            actualCaptureEncoding = AudioFormat.ENCODING_PCM_16BIT
+            captureFormat = AudioFormat.Builder()
+                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                .setSampleRate(CAPTURE_SAMPLE_RATE)
+                .setChannelMask(AudioFormat.CHANNEL_IN_STEREO)
+                .build()
+            recResult = openPrivilegedAudioRecord(shellCtx, captureFormat, audioMode)
+        }
+
+        if (recResult == null) {
+            try { writeFd.close() } catch (_: Throwable) {}
+            return false
+        }
+
+        val (record, policy, captureMode) = recResult
+
+        // Prepare optional Opus MediaCodec encoder
+        var opusEncoder: MediaCodec? = null
+        var effectiveFormatCode = formatCode
+        var effectiveSampleRate = if (targetSampleRate == 24_000 && formatCode == AUDIO_FMT_PCM16) 24_000 else CAPTURE_SAMPLE_RATE
+        var effectiveChannels = if (targetChannels == 1 && formatCode == AUDIO_FMT_PCM16) 1 else 2
+
+        if (formatCode == AUDIO_FMT_OPUS) {
+            opusEncoder = createOpusEncoder(opusBitrateBps.coerceIn(32_000, 320_000))
+            if (opusEncoder == null) {
+                dlog("Opus MediaCodec unavailable — falling back to PCM16 48kHz Stereo")
+                effectiveFormatCode = AUDIO_FMT_PCM16
+                effectiveSampleRate = CAPTURE_SAMPLE_RATE
+                effectiveChannels = 2
+            } else {
+                effectiveSampleRate = CAPTURE_SAMPLE_RATE
+                effectiveChannels = 2
+            }
+        }
+
+        audioRecord = record
+        registeredAudioPolicy = policy
+        audioFd = writeFd
+        audioRunning.set(true)
+        val fmtLabel = when (effectiveFormatCode) {
+            AUDIO_FMT_OPUS -> "Opus ${opusBitrateBps / 1000}kbps"
+            AUDIO_FMT_PCMF32 -> "PCM32F 48kHz"
+            else -> "PCM16 ${effectiveSampleRate / 1000}kHz ${if (effectiveChannels == 1) "Mono" else "Stereo"}"
+        }
+        lastError = "Audio OK ($captureMode · $fmtLabel)"
+        dlog("Audio streaming started: $lastError")
+
+        val thread = Thread({
+            Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
+            val out = ParcelFileDescriptor.AutoCloseOutputStream(writeFd)
+            val header = ByteBuffer.allocate(20).order(ByteOrder.BIG_ENDIAN)
+
+            fun writeAudioPacket(fmt: Int, ch: Int, flags: Int, sr: Int, tsUs: Long, payload: ByteArray, len: Int) {
+                header.clear()
+                header.put(fmt.toByte())
+                header.put(ch.toByte())
+                header.put(flags.toByte())
+                header.put(0)
+                header.putInt(sr)
+                header.putLong(tsUs)
+                header.putInt(len)
+                out.write(header.array(), 0, 20)
+                out.write(payload, 0, len)
+            }
+
+            var readCount = 0L
+            var totalBytes = 0L
+            var lastLogMs = System.currentTimeMillis()
+            val enc = opusEncoder
+
+            try {
+                if (enc != null) {
+                    // Opus path: read exact 20ms (3840 bytes) PCM16 chunks -> MediaCodec Opus -> pipe
+                    enc.start()
+                    val pcmBuf = ByteArray(OPUS_FRAME_BYTES)
+                    val outInfo = MediaCodec.BufferInfo()
+                    var ptsUs = 0L
+                    while (audioRunning.get()) {
+                        var filled = 0
+                        while (filled < OPUS_FRAME_BYTES && audioRunning.get()) {
+                            val r = record.read(pcmBuf, filled, OPUS_FRAME_BYTES - filled, AudioRecord.READ_BLOCKING)
+                            if (r > 0) filled += r else if (r < 0) {
+                                dlog("AudioRecord.read error $r (Opus)")
+                                break
+                            }
+                        }
+                        if (filled < OPUS_FRAME_BYTES) break
+
+                        val inIdx = enc.dequeueInputBuffer(15_000L)
+                        if (inIdx >= 0) {
+                            val inBuf = enc.getInputBuffer(inIdx)
+                            inBuf?.clear()
+                            inBuf?.put(pcmBuf, 0, filled)
+                            enc.queueInputBuffer(inIdx, 0, filled, ptsUs, 0)
+                            ptsUs += 20_000L
+                        }
+
+                        while (audioRunning.get()) {
+                            val outIdx = enc.dequeueOutputBuffer(outInfo, 0L)
+                            if (outIdx >= 0) {
+                                try {
+                                    val outBuf = enc.getOutputBuffer(outIdx)
+                                    val isCfg = (outInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
+                                    if (outBuf != null && outInfo.size > 0 && !isCfg) {
+                                        outBuf.position(outInfo.offset)
+                                        outBuf.limit(outInfo.offset + outInfo.size)
+                                        val opusBytes = ByteArray(outInfo.size)
+                                        outBuf.get(opusBytes)
+                                        writeAudioPacket(AUDIO_FMT_OPUS, 2, 0, CAPTURE_SAMPLE_RATE, outInfo.presentationTimeUs, opusBytes, opusBytes.size)
+                                        readCount++
+                                        totalBytes += opusBytes.size
+                                    }
+                                } finally {
+                                    enc.releaseOutputBuffer(outIdx, false)
+                                }
+                            } else {
+                                break
+                            }
+                        }
+
+                        val now = System.currentTimeMillis()
+                        if (now - lastLogMs >= 5000L) {
+                            dlog("Audio Opus stats ($captureMode): frames=$readCount totalKB=${totalBytes / 1024}")
+                            lastLogMs = now
+                        }
+                    }
+                } else if (actualCaptureEncoding == AudioFormat.ENCODING_PCM_FLOAT) {
+                    // Direct Float32 PCM capture
+                    val directBuf = ByteBuffer.allocateDirect(PCMF32_READ_BYTES)
+                    val copyBuf = ByteArray(PCMF32_READ_BYTES)
+                    while (audioRunning.get()) {
+                        directBuf.clear()
+                        val read = record.read(directBuf, PCMF32_READ_BYTES)
+                        if (read > 0) {
+                            directBuf.position(0)
+                            directBuf.get(copyBuf, 0, read)
+                            writeAudioPacket(AUDIO_FMT_PCMF32, 2, 0, CAPTURE_SAMPLE_RATE, System.nanoTime() / 1000L, copyBuf, read)
+                            readCount++
+                            totalBytes += read
+                        } else if (read < 0) {
+                            dlog("AudioRecord.read error $read (Float32)")
+                            break
+                        }
+                    }
+                } else {
+                    // PCM16 capture (optionally upconverted to Float32, downsampled to 24kHz, or mixed to Mono)
+                    val directBuf = ByteBuffer.allocateDirect(PCM16_READ_BYTES)
+                    val rawBuf = ByteArray(PCM16_READ_BYTES)
+                    val procBuf = ByteArray(PCM16_READ_BYTES * 2) // large enough for Float32 upconversion
+                    var windowPeak = 0
+
+                    while (audioRunning.get()) {
+                        directBuf.clear()
+                        val read = record.read(directBuf, PCM16_READ_BYTES)
+                        if (read > 0) {
+                            directBuf.position(0)
+                            directBuf.get(rawBuf, 0, read)
+
+                            var i = 0
+                            while (i + 1 < read) {
+                                val s = (rawBuf[i + 1].toInt() shl 8) or (rawBuf[i].toInt() and 0xFF)
+                                val a = abs(s)
+                                if (a > windowPeak) windowPeak = a
+                                i += 8
+                            }
+
+                            val tsUs = System.nanoTime() / 1000L
+                            when {
+                                effectiveFormatCode == AUDIO_FMT_PCMF32 -> {
+                                    // Convert PCM16 LE -> IEEE Float32 LE
+                                    val samples = read / 2
+                                    val outBb = ByteBuffer.wrap(procBuf, 0, samples * 4).order(ByteOrder.LITTLE_ENDIAN)
+                                    for (sIdx in 0 until samples) {
+                                        val sample = ((rawBuf[sIdx * 2 + 1].toInt() shl 8) or (rawBuf[sIdx * 2].toInt() and 0xFF)).toShort()
+                                        outBb.putFloat(sample / 32768.0f)
+                                    }
+                                    writeAudioPacket(AUDIO_FMT_PCMF32, 2, 0, CAPTURE_SAMPLE_RATE, tsUs, procBuf, samples * 4)
+                                }
+                                effectiveSampleRate == 24_000 -> {
+                                    // 2:1 averaged decimation (48kHz stereo -> 24kHz stereo)
+                                    val inFrames = read / 4
+                                    val outFrames = inFrames / 2
+                                    var outPos = 0
+                                    for (f in 0 until outFrames) {
+                                        val base0 = (f * 2) * 4
+                                        val base1 = base0 + 4
+                                        val l0 = ((rawBuf[base0 + 1].toInt() shl 8) or (rawBuf[base0].toInt() and 0xFF)).toShort().toInt()
+                                        val r0 = ((rawBuf[base0 + 3].toInt() shl 8) or (rawBuf[base0 + 2].toInt() and 0xFF)).toShort().toInt()
+                                        val l1 = ((rawBuf[base1 + 1].toInt() shl 8) or (rawBuf[base1].toInt() and 0xFF)).toShort().toInt()
+                                        val r1 = ((rawBuf[base1 + 3].toInt() shl 8) or (rawBuf[base1 + 2].toInt() and 0xFF)).toShort().toInt()
+                                        val lAvg = (l0 + l1) shr 1
+                                        val rAvg = (r0 + r1) shr 1
+                                        procBuf[outPos++] = (lAvg and 0xFF).toByte()
+                                        procBuf[outPos++] = ((lAvg shr 8) and 0xFF).toByte()
+                                        procBuf[outPos++] = (rAvg and 0xFF).toByte()
+                                        procBuf[outPos++] = ((rAvg shr 8) and 0xFF).toByte()
+                                    }
+                                    writeAudioPacket(AUDIO_FMT_PCM16, 2, 0, 24_000, tsUs, procBuf, outPos)
+                                }
+                                effectiveChannels == 1 -> {
+                                    // Stereo -> Mono mixdown (48kHz)
+                                    val inFrames = read / 4
+                                    var outPos = 0
+                                    for (f in 0 until inFrames) {
+                                        val base = f * 4
+                                        val l = ((rawBuf[base + 1].toInt() shl 8) or (rawBuf[base].toInt() and 0xFF)).toShort().toInt()
+                                        val r = ((rawBuf[base + 3].toInt() shl 8) or (rawBuf[base + 2].toInt() and 0xFF)).toShort().toInt()
+                                        val mono = (l + r) shr 1
+                                        procBuf[outPos++] = (mono and 0xFF).toByte()
+                                        procBuf[outPos++] = ((mono shr 8) and 0xFF).toByte()
+                                    }
+                                    writeAudioPacket(AUDIO_FMT_PCM16, 1, 0, CAPTURE_SAMPLE_RATE, tsUs, procBuf, outPos)
+                                }
+                                else -> {
+                                    writeAudioPacket(AUDIO_FMT_PCM16, 2, 0, CAPTURE_SAMPLE_RATE, tsUs, rawBuf, read)
+                                }
+                            }
+
+                            readCount++
+                            totalBytes += read
+                            if (readCount <= 2) {
+                                dlog("Audio read #$readCount ($captureMode): $read bytes, peak=$windowPeak")
+                            } else {
+                                val now = System.currentTimeMillis()
+                                if (now - lastLogMs >= 5000L) {
+                                    dlog("Audio stats ($captureMode · $fmtLabel): packets=$readCount totalKB=${totalBytes / 1024} peak=$windowPeak")
+                                    windowPeak = 0
+                                    lastLogMs = now
+                                }
+                            }
+                        } else if (read == 0) {
+                            Thread.sleep(5)
+                        } else {
+                            lastError = "AudioRecord.read returned $read ($captureMode)"
+                            dlog(lastError)
+                            break
+                        }
+                    }
+                }
+            } catch (t: Throwable) {
+                if (audioRunning.get()) {
+                    lastError = "Audio loop error ($captureMode): ${t.javaClass.simpleName}: ${t.message}"
+                    dlog(lastError)
+                }
+            } finally {
+                try { enc?.stop() } catch (_: Throwable) {}
+                try { enc?.release() } catch (_: Throwable) {}
+                dlog("Audio loop exited ($captureMode), packets=$readCount, totalKB=${totalBytes / 1024}")
+                try { out.close() } catch (_: Throwable) {}
+                cleanupAudioResources()
+            }
+        }, "ADMirror-AudioCapture")
+        audioThread = thread
+        thread.start()
+        return true
+    }
+
+    private fun createOpusEncoder(bitrateBps: Int): MediaCodec? {
+        return try {
+            val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_OPUS)
+            val fmt = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_OPUS, CAPTURE_SAMPLE_RATE, 2).apply {
+                setInteger(MediaFormat.KEY_BIT_RATE, bitrateBps)
+                setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 16384)
+            }
+            codec.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            dlog("Configured Opus encoder ${codec.name} @ ${bitrateBps / 1000} kbps")
+            codec
+        } catch (t: Throwable) {
+            dlog("Opus encoder init failed: ${t.message}")
+            null
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun openPrivilegedAudioRecord(
+        shellCtx: Context,
+        format: AudioFormat,
+        audioMode: Int
+    ): Triple<AudioRecord, Any?, String>? {
         val minBuf = AudioRecord.getMinBufferSize(
-            SAMPLE_RATE,
+            format.sampleRate,
             AudioFormat.CHANNEL_IN_STEREO,
-            AudioFormat.ENCODING_PCM_16BIT
-        ).coerceAtLeast(AUDIO_READ_BYTES * 2)
+            format.encoding
+        ).coerceAtLeast(PCM16_READ_BYTES * 2)
 
         val strategies = when (audioMode) {
             AUDIO_MODE_POLICY_KEEP_SPEAKER -> listOf("POLICY_RENDER")
@@ -433,13 +876,9 @@ class MirrorUserService : IMirrorUserService.Stub {
             }
         }
 
-        var record: AudioRecord? = null
-        var policy: Any? = null
-        var captureMode = ""
         val errors = mutableListOf<String>()
-
         for (strategy in strategies) {
-            dlog("Trying audio strategy: $strategy")
+            dlog("Trying audio strategy: $strategy (enc=${format.encoding})")
             var candidateRecord: AudioRecord? = null
             var candidatePolicy: Any? = null
 
@@ -464,9 +903,8 @@ class MirrorUserService : IMirrorUserService.Stub {
             }
 
             if (candidateRecord == null) continue
-
             if (candidateRecord.state != AudioRecord.STATE_INITIALIZED) {
-                val msg = "$strategy: state=${candidateRecord.state} (not INITIALIZED)"
+                val msg = "$strategy: state=${candidateRecord.state}"
                 dlog(msg)
                 errors.add(msg)
                 try { candidateRecord.release() } catch (_: Throwable) {}
@@ -474,23 +912,17 @@ class MirrorUserService : IMirrorUserService.Stub {
                 continue
             }
 
-            // Start recording synchronously right here so we catch startRecording failures immediately!
             try {
                 candidateRecord.startRecording()
                 val recState = candidateRecord.recordingState
-                dlog("$strategy: startRecording() done, recordingState=$recState, session=${candidateRecord.audioSessionId}, bufFrames=${candidateRecord.bufferSizeInFrames}")
+                dlog("$strategy: startRecording() done, recordingState=$recState, session=${candidateRecord.audioSessionId}")
                 if (recState != AudioRecord.RECORDSTATE_RECORDING) {
-                    val msg = "$strategy: recordingState=$recState (not RECORDING)"
-                    dlog(msg)
-                    errors.add(msg)
+                    errors.add("$strategy: recordingState=$recState")
                     try { candidateRecord.release() } catch (_: Throwable) {}
                     unregisterAudioPolicy(candidatePolicy)
                     continue
                 }
-                record = candidateRecord
-                policy = candidatePolicy
-                captureMode = strategy
-                break
+                return Triple(candidateRecord, candidatePolicy, strategy)
             } catch (t: Throwable) {
                 val msg = "$strategy startRecording threw: ${t.javaClass.simpleName}: ${t.message}"
                 dlog(msg)
@@ -499,98 +931,9 @@ class MirrorUserService : IMirrorUserService.Stub {
                 unregisterAudioPolicy(candidatePolicy)
             }
         }
-
-        if (record == null) {
-            lastError = "Audio init failed: ${errors.joinToString(" | ").ifEmpty { "no strategy succeeded" }}"
-            dlog(lastError)
-            try { writeFd.close() } catch (_: Throwable) {}
-            return false
-        }
-
-        audioRecord = record
-        registeredAudioPolicy = policy
-        audioFd = writeFd
-        audioRunning.set(true)
-        lastError = "Audio OK ($captureMode)"
-        dlog("Audio streaming started with $captureMode")
-
-        val thread = Thread({
-            Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
-            val out = ParcelFileDescriptor.AutoCloseOutputStream(writeFd)
-            val directBuf = ByteBuffer.allocateDirect(AUDIO_READ_BYTES)
-            val copyBuf = ByteArray(AUDIO_READ_BYTES)
-            val header = ByteBuffer.allocate(12).order(ByteOrder.BIG_ENDIAN)
-            var readCount = 0L
-            var totalBytes = 0L
-            var windowPeak = 0
-            var lastLogMs = System.currentTimeMillis()
-            try {
-                while (audioRunning.get()) {
-                    directBuf.clear()
-                    val read = record.read(directBuf, AUDIO_READ_BYTES)
-                    if (read > 0) {
-                        directBuf.position(0)
-                        directBuf.get(copyBuf, 0, read)
-
-                        // Compute peak 16-bit sample for diagnostics
-                        var i = 0
-                        while (i + 1 < read) {
-                            val lo = copyBuf[i].toInt() and 0xFF
-                            val hi = copyBuf[i + 1].toInt()
-                            val sample = (hi shl 8) or lo
-                            val a = abs(sample)
-                            if (a > windowPeak) windowPeak = a
-                            i += 8
-                        }
-
-                        val tsUs = System.nanoTime() / 1000L
-                        header.clear()
-                        header.putLong(tsUs)
-                        header.putInt(read)
-                        out.write(header.array(), 0, 12)
-                        out.write(copyBuf, 0, read)
-
-                        readCount++
-                        totalBytes += read
-                        if (readCount <= 3) {
-                            dlog("Audio read #$readCount ($captureMode): $read bytes, peak=$windowPeak")
-                        } else {
-                            val now = System.currentTimeMillis()
-                            if (now - lastLogMs >= 5000L) {
-                                dlog("Audio stats ($captureMode): packets=$readCount totalKB=${totalBytes / 1024} peak=$windowPeak")
-                                windowPeak = 0
-                                lastLogMs = now
-                            }
-                        }
-                    } else if (read == 0) {
-                        if (readCount == 0L) {
-                            val now = System.currentTimeMillis()
-                            if (now - lastLogMs >= 2000L) {
-                                dlog("Audio read ($captureMode) returned 0 bytes (waiting for playback...)")
-                                lastLogMs = now
-                            }
-                        }
-                        Thread.sleep(5)
-                    } else {
-                        lastError = "AudioRecord.read returned $read ($captureMode)"
-                        dlog(lastError)
-                        break
-                    }
-                }
-            } catch (t: Throwable) {
-                if (audioRunning.get()) {
-                    lastError = "Audio loop error ($captureMode): ${t.javaClass.simpleName}: ${t.message}"
-                    dlog(lastError)
-                }
-            } finally {
-                dlog("Audio loop exited ($captureMode), packets=$readCount, totalKB=${totalBytes / 1024}")
-                try { out.close() } catch (_: Throwable) {}
-                cleanupAudioResources()
-            }
-        }, "ADMirror-AudioCapture")
-        audioThread = thread
-        thread.start()
-        return true
+        lastError = "Audio init failed: ${errors.joinToString(" | ").ifEmpty { "no strategy succeeded" }}"
+        dlog(lastError)
+        return null
     }
 
     @SuppressLint("PrivateApi", "DiscouragedPrivateApi")
@@ -600,10 +943,7 @@ class MirrorUserService : IMirrorUserService.Stub {
         routeFlagName: String,
         errors: MutableList<String>
     ): Pair<AudioRecord, Any>? {
-        val usageProfiles = listOf(
-            "full" to true,
-            "media_only" to false
-        )
+        val usageProfiles = listOf("full" to true, "media_only" to false)
 
         for ((profileName, includeVoiceComm) in usageProfiles) {
             var policyObj: Any? = null
@@ -643,11 +983,7 @@ class MirrorUserService : IMirrorUserService.Stub {
                 }
 
                 val ruleMatchUsage = ruleClass.getField("RULE_MATCH_ATTRIBUTE_USAGE").getInt(null)
-                val addMixRule = ruleBuilderClass.getMethod(
-                    "addMixRule",
-                    Int::class.javaPrimitiveType,
-                    Any::class.java
-                )
+                val addMixRule = ruleBuilderClass.getMethod("addMixRule", Int::class.javaPrimitiveType, Any::class.java)
                 for (usage in usages) {
                     val attrs = AudioAttributes.Builder().setUsage(usage).build()
                     addMixRule.invoke(ruleBuilder, ruleMatchUsage, attrs)
@@ -659,8 +995,7 @@ class MirrorUserService : IMirrorUserService.Stub {
                 val mixBuilder = mixBuilderClass.getConstructor(ruleClass).newInstance(mixingRule)
                 mixBuilderClass.getMethod("setFormat", AudioFormat::class.java).invoke(mixBuilder, format)
                 val routeFlags = mixClass.getField(routeFlagName).getInt(null)
-                mixBuilderClass.getMethod("setRouteFlags", Int::class.javaPrimitiveType)
-                    .invoke(mixBuilder, routeFlags)
+                mixBuilderClass.getMethod("setRouteFlags", Int::class.javaPrimitiveType).invoke(mixBuilder, routeFlags)
                 val audioMix = mixBuilderClass.getMethod("build").invoke(mixBuilder)
 
                 val policyClass = Class.forName("android.media.audiopolicy.AudioPolicy")
@@ -669,29 +1004,18 @@ class MirrorUserService : IMirrorUserService.Stub {
                 policyBuilderClass.getMethod("addMix", mixClass).invoke(policyBuilder, audioMix)
                 policyObj = policyBuilderClass.getMethod("build").invoke(policyBuilder)
 
-                val registerStatic = AudioManager::class.java.getDeclaredMethod(
-                    "registerAudioPolicyStatic",
-                    policyClass
-                )
+                val registerStatic = AudioManager::class.java.getDeclaredMethod("registerAudioPolicyStatic", policyClass)
                 registerStatic.isAccessible = true
                 var status = registerStatic.invoke(null, policyObj) as Int
-                var policyStatus = try {
-                    policyClass.getMethod("getStatus").invoke(policyObj) as? Int ?: -1
-                } catch (_: Throwable) { -1 }
-                val mixReg = try {
-                    mixClass.getMethod("getRegistration").invoke(audioMix) as? String ?: ""
-                } catch (_: Throwable) { "" }
+                var policyStatus = try { policyClass.getMethod("getStatus").invoke(policyObj) as? Int ?: -1 } catch (_: Throwable) { -1 }
+                val mixReg = try { mixClass.getMethod("getRegistration").invoke(audioMix) as? String ?: "" } catch (_: Throwable) { "" }
                 dlog("registerAudioPolicyStatic($routeFlagName/$profileName) -> status=$status policyStatus=$policyStatus mixReg='$mixReg'")
 
                 if (status != 0) {
-                    // Try instance registerAudioPolicy fallback
                     val am = ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
                     if (am != null) {
-                        val regInst = AudioManager::class.java.getMethod("registerAudioPolicy", policyClass)
-                        status = regInst.invoke(am, policyObj) as Int
-                        policyStatus = try {
-                            policyClass.getMethod("getStatus").invoke(policyObj) as? Int ?: -1
-                        } catch (_: Throwable) { -1 }
+                        status = AudioManager::class.java.getMethod("registerAudioPolicy", policyClass).invoke(am, policyObj) as Int
+                        policyStatus = try { policyClass.getMethod("getStatus").invoke(policyObj) as? Int ?: -1 } catch (_: Throwable) { -1 }
                         dlog("registerAudioPolicy(instance) -> status=$status policyStatus=$policyStatus")
                     }
                 }
@@ -704,13 +1028,9 @@ class MirrorUserService : IMirrorUserService.Stub {
                 var record = createSink.invoke(policyObj, audioMix) as? AudioRecord
                 dlog("createAudioRecordSink($routeFlagName/$profileName) -> record=${record != null} state=${record?.state}")
 
-                // If AudioPolicy.createAudioRecordSink returned null or uninitialized on Android 15,
-                // construct the matching REMOTE_SUBMIX AudioRecord directly with FakeContext + mix address tag.
                 if (record == null || record.state != AudioRecord.STATE_INITIALIZED) {
                     try { record?.release() } catch (_: Throwable) {}
-                    val resolvedReg = try {
-                        mixClass.getMethod("getRegistration").invoke(audioMix) as? String ?: ""
-                    } catch (_: Throwable) { "" }
+                    val resolvedReg = try { mixClass.getMethod("getRegistration").invoke(audioMix) as? String ?: "" } catch (_: Throwable) { "" }
                     if (resolvedReg.isNotEmpty()) {
                         record = tryCreateDirectPolicySinkRecord(ctx, format, resolvedReg)
                     }
@@ -744,11 +1064,9 @@ class MirrorUserService : IMirrorUserService.Stub {
     ): AudioRecord? {
         return try {
             val attrBuilder = AudioAttributes.Builder()
-            val setPreset = AudioAttributes.Builder::class.java.getMethod(
-                "setInternalCapturePreset",
-                Int::class.javaPrimitiveType
-            )
-            setPreset.invoke(attrBuilder, MediaRecorder.AudioSource.REMOTE_SUBMIX)
+            AudioAttributes.Builder::class.java
+                .getMethod("setInternalCapturePreset", Int::class.javaPrimitiveType)
+                .invoke(attrBuilder, MediaRecorder.AudioSource.REMOTE_SUBMIX)
 
             val addTag = AudioAttributes.Builder::class.java.getMethod("addTag", String::class.java)
             addTag.invoke(attrBuilder, "addr=$mixRegistration")
@@ -756,10 +1074,10 @@ class MirrorUserService : IMirrorUserService.Stub {
             val attrs = attrBuilder.build()
 
             val minBuf = AudioRecord.getMinBufferSize(
-                SAMPLE_RATE,
+                format.sampleRate,
                 AudioFormat.CHANNEL_IN_STEREO,
-                AudioFormat.ENCODING_PCM_16BIT
-            ).coerceAtLeast(AUDIO_READ_BYTES * 2)
+                format.encoding
+            ).coerceAtLeast(PCM16_READ_BYTES * 2)
 
             val recBuilder = AudioRecord.Builder()
                 .setAudioFormat(format)
@@ -800,9 +1118,7 @@ class MirrorUserService : IMirrorUserService.Stub {
             }
             val rec = builder.build()
             dlog("REMOTE_SUBMIX AudioRecord built: state=${rec.state} bufSize=$bufferSize")
-            if (rec.state == AudioRecord.STATE_INITIALIZED) {
-                rec
-            } else {
+            if (rec.state == AudioRecord.STATE_INITIALIZED) rec else {
                 errors.add("REMOTE_SUBMIX state=${rec.state}")
                 rec.release()
                 null
@@ -821,10 +1137,7 @@ class MirrorUserService : IMirrorUserService.Stub {
         if (policy == null) return
         try {
             val policyClass = Class.forName("android.media.audiopolicy.AudioPolicy")
-            val unregister = AudioManager::class.java.getDeclaredMethod(
-                "unregisterAudioPolicyAsyncStatic",
-                policyClass
-            )
+            val unregister = AudioManager::class.java.getDeclaredMethod("unregisterAudioPolicyAsyncStatic", policyClass)
             unregister.isAccessible = true
             unregister.invoke(null, policy)
             dlog("Unregistered AudioPolicy")
@@ -953,7 +1266,7 @@ class MirrorUserService : IMirrorUserService.Stub {
                                 out.write(data)
 
                                 frameCount++
-                                if (frameCount <= 3) {
+                                if (frameCount <= 2) {
                                     val preview = data.take(12).joinToString(" ") { "%02X".format(it) }
                                     dlog("Video frame #$frameCount: flags=$flags size=${data.size} hex=[$preview]")
                                 }
@@ -1027,11 +1340,7 @@ class MirrorUserService : IMirrorUserService.Stub {
     }
 
     @SuppressLint("PrivateApi")
-    private fun createMirrorDisplay(
-        width: Int,
-        height: Int,
-        surface: Surface
-    ): String? {
+    private fun createMirrorDisplay(width: Int, height: Int, surface: Surface): String? {
         val errors = mutableListOf<String>()
 
         try {
@@ -1058,11 +1367,7 @@ class MirrorUserService : IMirrorUserService.Stub {
 
         try {
             val scClass = Class.forName("android.view.SurfaceControl")
-            val createDisplay = scClass.getMethod(
-                "createDisplay",
-                String::class.java,
-                Boolean::class.javaPrimitiveType
-            )
+            val createDisplay = scClass.getMethod("createDisplay", String::class.java, Boolean::class.javaPrimitiveType)
             val secure = (Process.myUid() == 0) || (Build.VERSION.SDK_INT < Build.VERSION_CODES.S)
             val token = createDisplay.invoke(null, "AD-Mirror", secure) as? IBinder
             if (token != null) {
@@ -1072,17 +1377,12 @@ class MirrorUserService : IMirrorUserService.Stub {
 
                 scClass.getMethod("openTransaction").invoke(null)
                 try {
-                    scClass.getMethod("setDisplaySurface", IBinder::class.java, Surface::class.java)
-                        .invoke(null, token, surface)
+                    scClass.getMethod("setDisplaySurface", IBinder::class.java, Surface::class.java).invoke(null, token, surface)
                     scClass.getMethod(
                         "setDisplayProjection",
-                        IBinder::class.java,
-                        Int::class.javaPrimitiveType,
-                        Rect::class.java,
-                        Rect::class.java
+                        IBinder::class.java, Int::class.javaPrimitiveType, Rect::class.java, Rect::class.java
                     ).invoke(null, token, 0, srcRect, dstRect)
-                    scClass.getMethod("setDisplayLayerStack", IBinder::class.java, Int::class.javaPrimitiveType)
-                        .invoke(null, token, 0)
+                    scClass.getMethod("setDisplayLayerStack", IBinder::class.java, Int::class.javaPrimitiveType).invoke(null, token, 0)
                 } finally {
                     scClass.getMethod("closeTransaction").invoke(null)
                 }
@@ -1103,11 +1403,9 @@ class MirrorUserService : IMirrorUserService.Stub {
 
     override fun requestKeyFrame() {
         try {
-            val params = Bundle().apply {
+            videoCodec?.setParameters(Bundle().apply {
                 putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
-            }
-            videoCodec?.setParameters(params)
-            dlog("Requested video keyframe")
+            })
         } catch (_: Throwable) {
         }
     }
@@ -1120,8 +1418,9 @@ class MirrorUserService : IMirrorUserService.Stub {
 
         surfaceControlDisplayToken?.let { token ->
             try {
-                val scClass = Class.forName("android.view.SurfaceControl")
-                scClass.getMethod("destroyDisplay", IBinder::class.java).invoke(null, token)
+                Class.forName("android.view.SurfaceControl")
+                    .getMethod("destroyDisplay", IBinder::class.java)
+                    .invoke(null, token)
             } catch (_: Throwable) {
             }
         }
@@ -1168,8 +1467,7 @@ class MirrorUserService : IMirrorUserService.Stub {
                 val rot = info.javaClass.getField("rotation").getInt(info)
                 if (w > 0 && h > 0) return intArrayOf(w, h, rot)
             }
-        } catch (t: Throwable) {
-            dlog("DisplayManagerGlobal.getDisplayInfo fallback: ${t.message}")
+        } catch (_: Throwable) {
         }
 
         try {
@@ -1188,16 +1486,13 @@ class MirrorUserService : IMirrorUserService.Stub {
                 }
                 return intArrayOf(w, h, rot)
             }
-        } catch (t: Throwable) {
-            dlog("getDisplayInfo failed: ${t.message}")
+        } catch (_: Throwable) {
         }
         return intArrayOf(1080, 1920, 0)
     }
 
     override fun getSupportedVideoCodecs(): Array<String> {
-        return HardwareCodecDetector.detectSupportedVideoCodecs()
-            .map { it.id }
-            .toTypedArray()
+        return HardwareCodecDetector.detectSupportedVideoCodecs().map { it.id }.toTypedArray()
     }
 
     override fun setDozeWhitelist(packageName: String?, enabled: Boolean): Boolean {

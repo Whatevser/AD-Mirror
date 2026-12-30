@@ -1,43 +1,83 @@
 class PcmRingProcessor extends AudioWorkletProcessor {
     constructor() {
         super();
-        // 16384 stereo frames (~341ms capacity at 48 kHz)
-        this.capacity = 16384;
+        // 32768 stereo frames (~682ms capacity at 48 kHz) to support up to 150ms jitter buffers cleanly
+        this.capacity = 32768;
         this.left = new Float32Array(this.capacity);
         this.right = new Float32Array(this.capacity);
         this.readIdx = 0;
         this.writeIdx = 0;
         this.available = 0;
 
-        // Target ~35ms low-latency buffer (1680 frames @ 48kHz), trim above ~85ms (4080 frames)
-        this.targetFrames = 1680;
-        this.maxFrames = 4080;
+        this.targetMs = 35;
+        this.updateThresholds();
         this.primed = false;
         this.statsCounter = 0;
 
         this.port.onmessage = (event) => {
             const msg = event.data;
-            if (msg === 'reset') {
+            if (!msg) return;
+            if (msg === 'reset' || msg.type === 'reset') {
                 this.readIdx = 0;
                 this.writeIdx = 0;
                 this.available = 0;
                 this.primed = false;
                 return;
             }
-            if (!(msg instanceof ArrayBuffer)) return;
-
-            const pcm16 = new Int16Array(msg);
-            const frames = pcm16.length >> 1;
-            const inv = 1.0 / 32768.0;
-
-            for (let i = 0; i < frames; i++) {
-                this.left[this.writeIdx] = pcm16[i * 2] * inv;
-                this.right[this.writeIdx] = pcm16[i * 2 + 1] * inv;
-                this.writeIdx = (this.writeIdx + 1) % this.capacity;
+            if (msg.type === 'config') {
+                if (typeof msg.bufferMs === 'number') {
+                    this.targetMs = Math.max(15, Math.min(250, msg.bufferMs));
+                    this.updateThresholds();
+                }
+                return;
             }
-            this.available = Math.min(this.capacity, this.available + frames);
+            if (!msg.buffer) return;
 
-            // Prevent latency drift over long sessions by trimming excess queued audio
+            const fmt = msg.fmt || 0; // 0 = PCM16, 1 = Float32 interleaved, 2 = Float32 planar [L...R...]
+            const ch = msg.ch || 2;
+            const inSr = msg.sr || sampleRate;
+            const ratio = Math.max(1, Math.round(sampleRate / inSr)); // 1 for 48k, 2 for 24k -> 48k
+
+            if (fmt === 0) {
+                const pcm16 = new Int16Array(msg.buffer);
+                const inv = 1.0 / 32768.0;
+                const frames = ch === 1 ? pcm16.length : (pcm16.length >> 1);
+                for (let i = 0; i < frames; i++) {
+                    const l = ch === 1 ? pcm16[i] * inv : pcm16[i * 2] * inv;
+                    const r = ch === 1 ? l : pcm16[i * 2 + 1] * inv;
+                    for (let k = 0; k < ratio; k++) {
+                        this.left[this.writeIdx] = l;
+                        this.right[this.writeIdx] = r;
+                        this.writeIdx = (this.writeIdx + 1) % this.capacity;
+                    }
+                }
+                this.available = Math.min(this.capacity, this.available + frames * ratio);
+            } else if (fmt === 1) {
+                const f32 = new Float32Array(msg.buffer);
+                const frames = ch === 1 ? f32.length : (f32.length >> 1);
+                for (let i = 0; i < frames; i++) {
+                    const l = ch === 1 ? f32[i] : f32[i * 2];
+                    const r = ch === 1 ? l : f32[i * 2 + 1];
+                    for (let k = 0; k < ratio; k++) {
+                        this.left[this.writeIdx] = l;
+                        this.right[this.writeIdx] = r;
+                        this.writeIdx = (this.writeIdx + 1) % this.capacity;
+                    }
+                }
+                this.available = Math.min(this.capacity, this.available + frames * ratio);
+            } else if (fmt === 2) {
+                const f32 = new Float32Array(msg.buffer);
+                const frames = ch === 1 ? f32.length : (f32.length >> 1);
+                for (let i = 0; i < frames; i++) {
+                    const l = f32[i];
+                    const r = ch === 1 ? l : f32[frames + i];
+                    this.left[this.writeIdx] = l;
+                    this.right[this.writeIdx] = r;
+                    this.writeIdx = (this.writeIdx + 1) % this.capacity;
+                }
+                this.available = Math.min(this.capacity, this.available + frames);
+            }
+
             if (this.available > this.maxFrames) {
                 const drop = this.available - this.targetFrames;
                 this.readIdx = (this.readIdx + drop) % this.capacity;
@@ -50,6 +90,11 @@ class PcmRingProcessor extends AudioWorkletProcessor {
         };
     }
 
+    updateThresholds() {
+        this.targetFrames = Math.round((sampleRate * this.targetMs) / 1000);
+        this.maxFrames = Math.min(this.capacity - 512, Math.max(this.targetFrames * 2 + 1024, 4096));
+    }
+
     process(_inputs, outputs) {
         const output = outputs[0];
         if (!output || output.length === 0) return true;
@@ -60,9 +105,7 @@ class PcmRingProcessor extends AudioWorkletProcessor {
         if (!this.primed || this.available < len) {
             outL.fill(0);
             if (outR !== outL) outR.fill(0);
-            if (this.available === 0) {
-                this.primed = false;
-            }
+            if (this.available === 0) this.primed = false;
         } else {
             for (let i = 0; i < len; i++) {
                 outL[i] = this.left[this.readIdx];
