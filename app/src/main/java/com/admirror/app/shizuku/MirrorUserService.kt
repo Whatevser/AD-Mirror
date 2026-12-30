@@ -164,7 +164,7 @@ class MirrorUserService : IMirrorUserService.Stub {
      * currentPackageName() == "com.android.shell" matching UID 2000.
      */
     @Synchronized
-    @SuppressLint("PrivateApi", "DiscouragedPrivateApi")
+    @SuppressLint("PrivateApi", "DiscouragedPrivateApi", "BlockedPrivateApi", "SoonBlockedPrivateApi")
     private fun ensureShellWorkarounds() {
         if (shellWorkaroundsApplied) return
         shellWorkaroundsApplied = true
